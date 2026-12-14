@@ -1,0 +1,11 @@
+# Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
+# SPDX-License-Identifier: MIT
+
+# Floating stable toolchain.
+#
+# Resolved at run time, so `cargo clippy -D warnings` can start failing on
+# untouched code the day a new stable lands (1.100.1, 2026-11-27). Keep `Cargo.toml`'s
+# `rust-version` in step with whatever stable currently is.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
