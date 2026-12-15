@@ -13,7 +13,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-bigip-conf-tree = { path = "../../../bigip-conf-tree-rs/rust/bigip-conf-tree" }
+bigip-conf-tree = { path = "../../../bigip-conf-tree-rs/crates/bigip-conf-tree" }
 tcl-dialect = { git = "https://github.com/bitwisecook/tcl-lsp", rev = "6bf8b9079231beea1c0cc0eca2de1bcfe1e994dd" }
 tcl-lexer = { git = "https://github.com/bitwisecook/tcl-lsp", rev = "6bf8b9079231beea1c0cc0eca2de1bcfe1e994dd" }
 tcl-registry = { git = "https://github.com/bitwisecook/tcl-lsp", rev = "6bf8b9079231beea1c0cc0eca2de1bcfe1e994dd" }
