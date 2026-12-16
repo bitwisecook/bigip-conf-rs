@@ -13,6 +13,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+bigip-archive-input = { path = "../../../bigip-archive-rs/crates/bigip-archive-input", optional = true }
 bigip-conf-tree = { path = "../../../bigip-conf-tree-rs/crates/bigip-conf-tree" }
 tcl-dialect = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }
 tcl-lexer = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }
@@ -36,6 +37,7 @@ thiserror = "2"
 uuid = { version = "1", optional = true, features = ["js"] }
 
 [features]
+archive-input = ["dep:bigip-archive-input"]
 vex-export = ["dep:cyclonedx-bom", "dep:uuid"]
 
 [lints]

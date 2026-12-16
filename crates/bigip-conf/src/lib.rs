@@ -19,6 +19,8 @@ pub mod f5_trailer;
 pub mod flow;
 pub mod graph;
 pub mod grep;
+#[cfg(feature = "archive-input")]
+pub mod input;
 pub mod irule_context;
 pub mod lint;
 pub mod pcap_enrich;
