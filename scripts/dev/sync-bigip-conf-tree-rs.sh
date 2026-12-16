@@ -12,35 +12,35 @@ fi
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 destination="$root/../bigip-conf-tree-rs"
 upstream=https://github.com/bitwisecook/bigip-conf-tree-rs.git
-revision=$(<"$root/bigip-conf-tree-rs.rev")
-if [[ ! "$revision" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "Expected a full bigip-conf-tree-rs SHA-256 commit ID in bigip-conf-tree-rs.rev" >&2
+tag=$(<"$root/bigip-conf-tree-rs.rev")
+if [[ ! "$tag" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "Expected a release or integration tag in the dependency pin file" >&2
     exit 1
 fi
-
+ref="refs/tags/$tag"
 if [[ -e "$destination" || -L "$destination" ]]; then
     if [[ -L "$destination" || ! -d "$destination/.git" ]] ||
         [[ "$(git -C "$destination" remote get-url origin)" != "$upstream" ]]; then
         echo "Move the existing path before fetching bigip-conf-tree-rs: $destination" >&2
         exit 1
     fi
-    changes=$(git -C "$destination" status --porcelain)
-    if [[ "$(git -C "$destination" rev-parse HEAD)" == "$revision" && -z "$changes" ]]; then
-        exit 0
+    if ! git -C "$destination" rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
+        git -C "$destination" fetch --quiet origin "$ref:$ref"
     fi
+    revision=$(git -C "$destination" rev-parse --verify "$ref^{commit}")
+    changes=$(git -C "$destination" status --porcelain)
     if [[ -n "$changes" ]]; then
-        echo "Preserve your changes in $destination before switching to the pinned revision" >&2
+        echo "Preserve your changes in $destination before switching to $tag" >&2
         exit 1
     fi
-    if ! git -C "$destination" cat-file -e "$revision^{commit}" 2>/dev/null; then
-        git -C "$destination" fetch --quiet origin "$revision"
+    if [[ "$(git -C "$destination" rev-parse HEAD)" != "$revision" ]]; then
+        git -C "$destination" -c advice.detachedHead=false checkout --quiet --detach "$revision"
     fi
-    git -C "$destination" -c advice.detachedHead=false checkout --quiet --detach "$revision"
 else
     mkdir -p "$(dirname "$destination")"
     scratch=$(mktemp -d "$root/../bigip-conf-tree-rs.XXXXXX")
     trap 'rm -rf "$scratch"' EXIT
-    git clone --quiet --no-checkout "$upstream" "$scratch"
-    git -C "$scratch" -c advice.detachedHead=false checkout --quiet --detach "$revision"
+    git clone --quiet --depth 1 --branch "$tag" --no-checkout "$upstream" "$scratch"
+    git -C "$scratch" -c advice.detachedHead=false checkout --quiet --detach "$ref^{commit}"
     mv "$scratch" "$destination"
 fi
