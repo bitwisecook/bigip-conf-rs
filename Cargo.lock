@@ -92,6 +92,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bigip-conf"
+version = "0.1.0"
+dependencies = [
+ "bigip-conf-tree",
+ "cyclonedx-bom",
+ "fluent-uri",
+ "indexmap",
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tcl-core-types",
+ "tcl-dialect",
+ "tcl-irules",
+ "tcl-lexer",
+ "tcl-registry",
+ "tcl-sslictcl",
+ "tcl-syntax",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "bigip-conf-tree"
 version = "0.1.0"
 dependencies = [
@@ -104,6 +128,15 @@ dependencies = [
  "tcl-lexer",
  "tcl-registry",
  "thiserror",
+]
+
+[[package]]
+name = "bigip-f5mku"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -1238,30 +1271,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tcl-bigip"
-version = "0.1.0"
-dependencies = [
- "bigip-conf-tree",
- "cyclonedx-bom",
- "fluent-uri",
- "indexmap",
- "ipnet",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tcl-core-types",
- "tcl-dialect",
- "tcl-irules",
- "tcl-lexer",
- "tcl-registry",
- "tcl-sslictcl",
- "tcl-syntax",
- "thiserror",
- "uuid",
-]
-
-[[package]]
 name = "tcl-bytecode"
 version = "0.1.0"
 source = "git+https://github.com/bitwisecook/tcl-lsp?tag=bigip-integration-v1#6bf8b9079231beea1c0cc0eca2de1bcfe1e994dd"
@@ -1327,15 +1336,6 @@ source = "git+https://github.com/bitwisecook/tcl-lsp?tag=bigip-integration-v1#6b
 name = "tcl-dialect"
 version = "0.1.0"
 source = "git+https://github.com/bitwisecook/tcl-lsp?tag=bigip-integration-v1#6bf8b9079231beea1c0cc0eca2de1bcfe1e994dd"
-
-[[package]]
-name = "tcl-f5mku"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64 0.23.1",
- "getrandom 0.4.4",
-]
 
 [[package]]
 name = "tcl-irules"

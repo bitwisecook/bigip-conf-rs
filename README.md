@@ -4,8 +4,8 @@ Rust libraries for reading, modelling and managing BIG-IP configuration offline.
 
 | Crate | Responsibility |
 | --- | --- |
-| `tcl-bigip` | Configuration validation, redaction, transformation and tmsh emission, with compatible re-exports for parsing and graph analysis |
-| `tcl-f5mku` | SecureVault master-key envelope handling |
+| `bigip-conf` | Configuration validation, redaction, transformation and tmsh emission, with compatible re-exports for parsing and graph analysis |
+| `bigip-f5mku` | SecureVault master-key envelope handling |
 
 The typed object model, config parser, object reference graph, profile
 stack resolution and archive reader come from [bigip-conf-tree-rs](https://github.com/bitwisecook/bigip-conf-tree-rs).

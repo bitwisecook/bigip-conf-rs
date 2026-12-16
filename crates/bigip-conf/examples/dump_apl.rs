@@ -1,0 +1,16 @@
+// Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
+// SPDX-License-Identifier: MIT
+
+//! Parse an F5 iApp APL file and print its canonical JSON document.
+//!
+//! Used by the differential harness: `dump_apl <path>` prints the
+//! JSON that `_rust_bridge.rebuild_apl` reconstructs the
+//! `AplModel` from.
+
+fn main() {
+    let path = std::env::args().nth(1).expect("usage: dump_apl <path>");
+    let src = std::fs::read_to_string(&path).expect("read source");
+    let model = bigip_conf::apl::parse_apl(&src);
+    let json = bigip_conf::apl::model_to_canonical(&model);
+    println!("{}", serde_json::to_string(&json).expect("serialise"));
+}
