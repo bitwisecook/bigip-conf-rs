@@ -702,19 +702,10 @@ fn pool_non_member_changed(old_pool: &BigipPool, new_pool: &BigipPool) -> bool {
 
 // Renderers
 
-/// Quote `value` for tmsh if it contains whitespace or braces.
+/// The value with the quotes of tmsh, if it needs them. The text reader has
+/// the one implementation, so the reader gets the same value back.
 fn quote(value: &str) -> String {
-    if value.is_empty() {
-        return "\"\"".to_owned();
-    }
-    if value
-        .chars()
-        .any(|ch| matches!(ch, ' ' | '\t' | '{' | '}' | '"'))
-    {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        return format!("\"{escaped}\"");
-    }
-    value.to_owned()
+    bigip_conf_tree::objects::quote(value).into_owned()
 }
 
 fn render_node(verb: &str, node: &BigipNode) -> String {
