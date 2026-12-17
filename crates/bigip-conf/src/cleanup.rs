@@ -3,23 +3,27 @@
 
 //! Cleanup analysis (powers `f5 cleanup` / `clean`).
 //!
-//! Walks the forward reference graph from every `ltm virtual` / `gtm wide-IP`
-//! root; any in-scope, deletable object not reached is a cleanup candidate. The
-//! candidates are emitted in reverse-topological order so each `tmsh delete`
-//! runs after the objects that reference its target are already gone.
+//! Walks what every `ltm virtual` and GTM wide IP uses, through every kind of
+//! link, including names found in text and in iRules code. Any in-scope,
+//! deletable object that no walk reaches is a candidate. The candidates come
+//! in the reverse of the order of the links, so each `tmsh delete` runs after
+//! the objects that use its target are gone.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
-use crate::graph::{ObjectEdge, ObjectGraph, ObjectNode};
+use bigip_object::graph::NodeId;
+use bigip_object::{Direction, Object, View, order};
+
+use crate::graph::{Sources, Stanza};
 use crate::range::Range;
-use crate::stats::{deletable_kinds, is_root_kind};
+use crate::stats::{is_deletable_kind, is_root_kind};
 
 /// One BIG-IP object proposed for deletion.
 pub struct CleanupCandidate {
-    /// Stable graph node id.
+    /// Stable object id, `{file}:{line}:{column}:{kind}:{name}`.
     pub node_id: String,
-    /// Source URI.
+    /// The file it was read from.
     pub uri: String,
     /// tmsh module word.
     pub module: String,
@@ -39,11 +43,11 @@ pub struct CleanupCandidate {
 
 /// Result of [`compute_cleanup`].
 pub struct CleanupReport {
-    /// Candidates in reverse-topological (delete) order.
+    /// Candidates in delete order: users before what they use.
     pub candidates: Vec<CleanupCandidate>,
-    /// Kept node ids (reachable from a root), sorted.
+    /// Kept object ids (reachable from a root), sorted.
     pub kept: Vec<String>,
-    /// Root node ids, sorted.
+    /// Root object ids, sorted.
     pub roots: Vec<String>,
     /// Per-kind candidate counts, in first-appearance order.
     pub summary: Vec<(String, usize)>,
@@ -51,100 +55,84 @@ pub struct CleanupReport {
     pub tmsh_script: String,
 }
 
-fn build_delete_command(node: &ObjectNode) -> String {
-    format!(
-        "delete {} {} {}",
-        node.module, node.object_type, node.identifier
-    )
-}
-
 fn matches_keep_filter<S: BuildHasher>(
-    node: &ObjectNode,
+    stanza: &Stanza<'_>,
     keep_paths: &HashSet<String, S>,
     keep_partitions: &[String],
 ) -> bool {
-    keep_paths.contains(&node.identifier)
+    keep_paths.contains(&stanza.name)
         || keep_partitions
             .iter()
-            .any(|prefix| node.identifier.starts_with(prefix))
+            .any(|prefix| stanza.name.starts_with(prefix))
 }
 
-/// Compute the cleanup report. `source_uris` should be the sorted input URIs
-/// (used only in the script header).
+/// Compute the cleanup report over a view. `files` are the `(file, text)`
+/// pairs that the view was read from.
 #[must_use]
 pub fn compute_cleanup<S: BuildHasher>(
-    graph: &ObjectGraph,
-    source_uris: &[String],
+    view: &View,
+    files: &[(&str, &str)],
     keep_paths: &HashSet<String, S>,
     keep_partitions: &[String],
 ) -> CleanupReport {
-    let all_nodes: Vec<&ObjectNode> = graph
-        .nodes_by_uri
+    let sources = Sources::new(view, files);
+    let stanzas = sources.stanzas();
+
+    // Roots: every virtual and wide IP.
+    let roots: Vec<Object<'_>> = stanzas
         .iter()
-        .flat_map(|(_uri, nodes)| nodes.iter())
+        .map(|stanza| stanza.object)
+        .filter(|object| is_root_kind(object.kind()))
         .collect();
 
-    let mut outgoing: HashMap<&str, Vec<&ObjectEdge>> = HashMap::new();
-    for edge in &graph.edges {
-        outgoing
-            .entry(edge.source_id.as_str())
-            .or_default()
-            .push(edge);
-    }
-
-    // Roots: every virtual / wide-IP, in node order.
-    let root_ids: Vec<&str> = all_nodes
-        .iter()
-        .filter(|n| is_root_kind(n.kind))
-        .map(|n| n.node_id.as_str())
-        .collect();
-
-    // BFS reachability from the roots over outgoing edges.
-    let mut kept: HashSet<&str> = root_ids.iter().copied().collect();
-    let mut queue: VecDeque<&str> = root_ids.iter().copied().collect();
-    while let Some(nid) = queue.pop_front() {
-        if let Some(edges) = outgoing.get(nid) {
-            for edge in edges {
-                if kept.insert(edge.target_id.as_str()) {
-                    queue.push_back(edge.target_id.as_str());
-                }
-            }
+    // Everything a root uses, through any link. A walk need not go past an
+    // object that an earlier walk kept, since that walk went on from it.
+    let mut kept: HashSet<Object<'_>> = HashSet::new();
+    for root in &roots {
+        if !kept.insert(*root) {
+            continue;
         }
+        let reached = root.walk(Direction::Uses, &|object| !kept.contains(&object), None);
+        kept.extend(reached.into_iter().map(|found| found.object));
     }
 
-    let deletable = deletable_kinds();
     // Candidates: unreached, in ltm/gtm scope, deletable kind, not kept-filtered.
-    let candidates: HashMap<&str, &ObjectNode> = all_nodes
+    let candidates: HashMap<NodeId, &Stanza<'_>> = stanzas
         .iter()
-        .copied()
-        .filter(|node| {
-            !kept.contains(node.node_id.as_str())
-                && matches!(node.module.as_str(), "ltm" | "gtm")
-                && node.kind.is_some_and(|k| deletable.contains(k))
-                && !matches_keep_filter(node, keep_paths, keep_partitions)
+        .filter(|stanza| {
+            !kept.contains(&stanza.object)
+                && matches!(stanza.module.as_str(), "ltm" | "gtm")
+                && is_deletable_kind(stanza.object.kind())
+                && !matches_keep_filter(stanza, keep_paths, keep_partitions)
         })
-        .map(|n| (n.node_id.as_str(), n))
+        .map(|stanza| (stanza.object.id(), stanza))
         .collect();
 
-    let order = topological_order(&candidates, &graph.edges);
-
+    // The order of the links puts each object after what it uses, so its
+    // reverse deletes users first.
+    let order = order::objects(sources.view());
     let mut candidate_list = Vec::new();
     let mut summary_order: Vec<String> = Vec::new();
     let mut summary_counts: HashMap<String, usize> = HashMap::new();
-    for nid in &order {
-        let node = candidates[nid.as_str()];
+    for id in order.objects.iter().rev() {
+        let Some(stanza) = candidates.get(id) else {
+            continue;
+        };
         candidate_list.push(CleanupCandidate {
-            node_id: node.node_id.clone(),
-            uri: node.uri.clone(),
-            module: node.module.clone(),
-            object_type: node.object_type.clone(),
-            full_path: node.identifier.clone(),
-            kind: node.kind,
-            delete_command: build_delete_command(node),
+            node_id: stanza.id.clone(),
+            uri: stanza.file.clone(),
+            module: stanza.module.clone(),
+            object_type: stanza.object_type.clone(),
+            full_path: stanza.name.clone(),
+            kind: stanza.kind,
+            delete_command: format!(
+                "delete {} {} {}",
+                stanza.module, stanza.object_type, stanza.name
+            ),
             reason: "not reachable from any virtual server / wide-IP".to_owned(),
-            range: node.range,
+            range: stanza.range,
         });
-        let key = node.kind.unwrap_or("<unknown>").to_owned();
+        let key = stanza.kind.unwrap_or("<unknown>").to_owned();
         if let Some(c) = summary_counts.get_mut(&key) {
             *c += 1;
         } else {
@@ -157,78 +145,32 @@ pub fn compute_cleanup<S: BuildHasher>(
         .map(|k| (k.clone(), summary_counts[k]))
         .collect();
 
-    let tmsh_script = format_tmsh_script(&candidate_list, &summary, root_ids.len(), source_uris);
+    let tmsh_script = format_tmsh_script(
+        &candidate_list,
+        &summary,
+        roots.len(),
+        &sources.file_names(),
+    );
 
-    let mut kept_sorted: Vec<String> = kept.iter().map(|s| (*s).to_owned()).collect();
-    kept_sorted.sort();
-    let mut roots_sorted: Vec<String> = root_ids.iter().map(|s| (*s).to_owned()).collect();
-    roots_sorted.sort();
+    let mut kept_ids: Vec<String> = kept
+        .iter()
+        .filter(|object| object.parent().is_none())
+        .map(|object| sources.id(*object).to_owned())
+        .collect();
+    kept_ids.sort();
+    let mut root_ids: Vec<String> = roots
+        .iter()
+        .map(|object| sources.id(*object).to_owned())
+        .collect();
+    root_ids.sort();
 
     CleanupReport {
         candidates: candidate_list,
-        kept: kept_sorted,
-        roots: roots_sorted,
+        kept: kept_ids,
+        roots: root_ids,
         summary,
         tmsh_script,
     }
-}
-
-/// Topologically sort candidates so referrers precede referents, with a
-/// deterministic `(kind, identifier)` tie-break.
-fn topological_order(candidates: &HashMap<&str, &ObjectNode>, edges: &[ObjectEdge]) -> Vec<String> {
-    let mut in_degree: HashMap<&str, usize> = candidates.keys().map(|k| (*k, 0usize)).collect();
-    let mut out_adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-    for edge in edges {
-        let (s, t) = (edge.source_id.as_str(), edge.target_id.as_str());
-        if !candidates.contains_key(s) || !candidates.contains_key(t) || s == t {
-            continue;
-        }
-        if seen.insert((s, t)) {
-            out_adj.entry(s).or_default().push(t);
-            *in_degree.get_mut(t).expect("target in candidates") += 1;
-        }
-    }
-
-    let sort_key = |nid: &str| -> (&'static str, String) {
-        let node = candidates[nid];
-        (node.kind.unwrap_or(""), node.identifier.clone())
-    };
-
-    let mut ready: Vec<&str> = in_degree
-        .iter()
-        .filter(|&(_, &d)| d == 0)
-        .map(|(n, _)| *n)
-        .collect();
-    ready.sort_by_key(|n| sort_key(n));
-    let mut queue: VecDeque<&str> = ready.into_iter().collect();
-    let mut order: Vec<&str> = Vec::new();
-    while let Some(nid) = queue.pop_front() {
-        order.push(nid);
-        if let Some(neighbours) = out_adj.get(nid) {
-            let mut sorted_neighbours = neighbours.clone();
-            sorted_neighbours.sort_by_key(|n| sort_key(n));
-            for neighbour in sorted_neighbours {
-                let d = in_degree.get_mut(neighbour).expect("neighbour tracked");
-                *d -= 1;
-                if *d == 0 {
-                    queue.push_back(neighbour);
-                }
-            }
-        }
-    }
-
-    if order.len() < candidates.len() {
-        let order_set: HashSet<&str> = order.iter().copied().collect();
-        let mut leftover: Vec<&str> = candidates
-            .keys()
-            .copied()
-            .filter(|n| !order_set.contains(n))
-            .collect();
-        leftover.sort_by_key(|n| sort_key(n));
-        order.extend(leftover);
-    }
-    order.into_iter().map(str::to_owned).collect()
 }
 
 fn format_tmsh_script(

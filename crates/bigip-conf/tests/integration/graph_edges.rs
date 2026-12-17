@@ -1,43 +1,55 @@
 // Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
 // SPDX-License-Identifier: MIT
 
-//! Differential tests for the **complete** BIG-IP graph edge walk on a
-//! realistic `bigip.conf` — the pilot value-spec dispatch, the legacy
-//! token-scan fallback, AND the iRule body walker.
-//! Companion to `graph_pilot.rs`, which exercises the compound pilot specs on a
-//! synthetic fixture; this pins the full walk on real config. The graph
-//! reproduces the expected edge set exactly. Self-contained — no external
-//! fixture generator at test time.
+//! Every link of a realistic `bigip.conf`, as the graph export gives it: the
+//! fields that the model describes, names in other properties, and the names
+//! that commands in iRules code give. The links match the expected set
+//! exactly. Self-contained.
 
-use bigip_conf::graph::{GraphContext, build_bigip_object_graph};
-use bigip_conf::parser::parse_bigip_conf;
+use bigip_conf::graph::export_graph;
+use bigip_conf_tree::objects::read_view;
+
+/// The edges of a JSON export, one `source\ttarget\tfield\tkind` line each.
+pub(crate) fn edge_lines(json: &str) -> Vec<String> {
+    let value: serde_json::Value = serde_json::from_str(json).expect("json");
+    let edges = value["edges"].as_array().expect("edges");
+    edges
+        .iter()
+        .map(|edge| {
+            let field = |key: &str| edge[key].as_str().expect("string").to_owned();
+            format!(
+                "{}\t{}\t{}\t{}",
+                field("source"),
+                field("target"),
+                field("viaProperty"),
+                field("viaKind")
+            )
+        })
+        .collect()
+}
 
 #[test]
 fn graph_edges() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let source = std::fs::read_to_string(format!("{dir}/bigip.conf")).expect("read config");
     let golden = std::fs::read_to_string(format!("{dir}/graph_edges.golden.tsv")).expect("golden");
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
+    let export = export_graph(&view, &files, "json", &[], false, None).expect("export");
 
-    let cfg = parse_bigip_conf(&source, "Common");
-    let uri = "test://config".to_owned();
-    let sources = [(uri.clone(), source)];
-    let configs = [(uri, &cfg)];
-
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&sources, &configs, &ctx);
-
-    let got: Vec<String> = graph
-        .edges
-        .iter()
-        .map(|e| {
-            format!(
-                "{}\t{}\t{}\t{}",
-                e.source_id, e.target_id, e.via_property, e.via_kind
-            )
-        })
-        .collect();
+    let got = edge_lines(&export.text);
     let want: Vec<&str> = golden.lines().collect();
-
-    // Exact ordered comparison against the expected edge set.
     assert_eq!(got, want, "graph edges differ from the expected set");
+
+    let has = |needle: &str| got.iter().any(|edge| edge.contains(needle));
+    // A described field, a part's field, properties, and iRules code.
+    assert!(has(
+        "/Common/www_vs\ttest://config:66:0:ltm pool:/Common/web_pool\tdefault-pool\t"
+    ));
+    assert!(has("\tmembers.node\tltm_node"));
+    assert!(has("\tprofiles\tltm_profile_http"));
+    assert!(has("\tpersist\tltm_persistence_cookie"));
+    assert!(has("\tsource-address-translation\tltm_snatpool"));
+    assert!(has("\tirule:pool\tltm_pool"));
+    assert!(has("\tirule:class\tltm_data_group_internal"));
 }

@@ -1,5 +1,5 @@
 {
-  "totalObjects": 56,
+  "totalObjects": 28,
   "objectCounts": {
     "pool": 3,
     "virtual": 4,
@@ -10,7 +10,7 @@
     "snatpool": 1,
     "persistence": 2,
     "rule": 5,
-    "generic": 28
+    "generic": 0
   },
   "partitionCounts": {
     "/Common/": 10
@@ -30,43 +30,43 @@
   "topReferenced": [
     {
       "identifier": "/Common/my_tcp_profile",
-      "incomingEdges": 8
+      "incomingEdges": 4
     },
     {
       "identifier": "/Common/my_http_monitor",
-      "incomingEdges": 6
-    },
-    {
-      "identifier": "/Common/my_clientssl",
-      "incomingEdges": 6
-    },
-    {
-      "identifier": "/Common/route_by_host",
-      "incomingEdges": 6
-    },
-    {
-      "identifier": "/Common/web_pool",
-      "incomingEdges": 5
-    },
-    {
-      "identifier": "/Common/web2",
-      "incomingEdges": 4
-    },
-    {
-      "identifier": "/Common/my_http_profile",
-      "incomingEdges": 4
-    },
-    {
-      "identifier": "/Common/api_pool",
       "incomingEdges": 3
     },
     {
-      "identifier": "/Common/web1",
+      "identifier": "/Common/web_pool",
+      "incomingEdges": 3
+    },
+    {
+      "identifier": "/Common/my_clientssl",
+      "incomingEdges": 3
+    },
+    {
+      "identifier": "/Common/route_by_host",
+      "incomingEdges": 3
+    },
+    {
+      "identifier": "/Common/web2",
       "incomingEdges": 2
     },
     {
-      "identifier": "/Common/web3",
+      "identifier": "/Common/api_pool",
       "incomingEdges": 2
+    },
+    {
+      "identifier": "/Common/my_http_profile",
+      "incomingEdges": 2
+    },
+    {
+      "identifier": "/Common/allowed_hosts",
+      "incomingEdges": 1
+    },
+    {
+      "identifier": "/Common/blocked_ips",
+      "incomingEdges": 1
     }
   ],
   "orphanCount": 3

@@ -15,6 +15,7 @@ authors.workspace = true
 [dependencies]
 bigip-archive-input = { path = "../../../bigip-archive-rs/crates/bigip-archive-input", optional = true }
 bigip-conf-tree = { path = "../../../bigip-conf-tree-rs/crates/bigip-conf-tree" }
+bigip-object = { path = "../../../bigip-conf-tree-rs/crates/bigip-object" }
 tcl-dialect = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }
 tcl-lexer = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }
 tcl-registry = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }

@@ -46,7 +46,7 @@ use crate::parser::helpers::{
 use crate::profile_graph::ConfiguredProfiles;
 use crate::range::Range;
 use crate::value::MonitorExpression;
-use bigip_conf_tree::graph::{clean_reference_name as clean_name, reference_candidates};
+use bigip_conf_tree::names::{clean_reference_name as clean_name, reference_candidates};
 
 mod datagroup_enumeration;
 mod datagroup_prefix;

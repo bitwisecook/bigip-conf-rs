@@ -3,31 +3,29 @@
 
 //! BIG-IP reference-graph search engine (powers `f5 grep` / `related`).
 //!
-//! Seeds from every [`ObjectNode`] whose identifier (or, for `--cidr`, whose
-//! path / header / body) matches the pattern, then BFS-walks the reference graph
-//! produced by [`crate::graph::build_bigip_object_graph`] forward / reverse /
-//! both to `max_depth` (bounded by `max_nodes`), and renders a text or JSON
+//! Seeds from every stanza of a view whose name (or, for `--cidr`, whose name,
+//! header or body) matches the pattern, then walks the links of the view
+//! forward (what the seeds use), in reverse (what uses them) or both, to
+//! `max_depth` links (bounded by `max_nodes`), and renders a text or JSON
 //! report.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
+use bigip_object::{Direction, Object, View};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use regex::Regex;
 
 use crate::error::BigipError;
-use crate::graph::{ObjectEdge, ObjectGraph, ObjectNode};
+use crate::graph::{Sources, Stanza, reach};
 use crate::range::Range;
 
 /// The accepted traversal directions.
 pub const DIRECTIONS: [&str; 3] = ["both", "forward", "reverse"];
 
 /// Closed vocabulary backing [`DIRECTIONS`]. `GrepArgs::direction` (CLI input)
-/// and `GrepReport::direction` (JSON/text output) stay `&str`/`String` — those
-/// are wire spellings a user types and a report emits, so the string is kept
-/// there at that boundary — but the two BFS direction checks
-/// in [`expand_bfs`] dispatch on this enum via [`GrepDirection::from_str`]
-/// instead of re-matching the raw string at each site.
+/// and `GrepReport::direction` (JSON/text output) stay `&str`/`String`, the
+/// spellings a user types and a report emits; [`expand`] parses them to this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrepDirection {
     Both,
@@ -36,14 +34,13 @@ enum GrepDirection {
 }
 
 impl GrepDirection {
-    /// Whether this direction walks outgoing edges.
-    fn walks_forward(self) -> bool {
-        matches!(self, GrepDirection::Forward | GrepDirection::Both)
-    }
-
-    /// Whether this direction walks incoming edges.
-    fn walks_reverse(self) -> bool {
-        matches!(self, GrepDirection::Reverse | GrepDirection::Both)
+    /// The walks this direction makes.
+    fn walks(self) -> &'static [Direction] {
+        match self {
+            GrepDirection::Both => &[Direction::Uses, Direction::UsedBy],
+            GrepDirection::Forward => &[Direction::Uses],
+            GrepDirection::Reverse => &[Direction::UsedBy],
+        }
     }
 }
 
@@ -63,9 +60,9 @@ impl std::str::FromStr for GrepDirection {
 /// One object in the grep result — a seed or a related object.
 #[derive(Debug, Clone)]
 pub struct GrepObject {
-    /// Stable graph node id.
+    /// Stable object id, `{file}:{line}:{column}:{kind}:{name}`.
     pub node_id: String,
-    /// Source URI this node came from.
+    /// The file it was read from.
     pub uri: String,
     /// tmsh module word.
     pub module: String,
@@ -79,7 +76,7 @@ pub struct GrepObject {
     pub header: String,
     /// Stanza body.
     pub body: String,
-    /// BFS depth (0 for seeds).
+    /// Links from the nearest seed (0 for seeds).
     pub depth: usize,
     /// Whether this object directly matched the pattern.
     pub is_seed: bool,
@@ -87,16 +84,18 @@ pub struct GrepObject {
     pub range: Range,
 }
 
-/// One reference edge between two objects in the grep result.
+/// One link between two objects in the grep result.
 #[derive(Debug, Clone)]
 pub struct GrepEdge {
-    /// Referencing node id.
+    /// Id of the object that uses the target.
     pub source_id: String,
-    /// Referenced node id.
+    /// Id of the object it uses.
     pub target_id: String,
-    /// The property the reference came through.
+    /// The field of the link: `members.node` for a link of a pool member,
+    /// `irule:<command>` for a command in iRules code.
     pub via_property: String,
-    /// The registry kind the reference resolved through.
+    /// The registry kind of the target, or its kind if the registry does not
+    /// know it.
     pub via_kind: String,
 }
 
@@ -111,13 +110,13 @@ pub struct GrepReport {
     pub use_cidr: bool,
     /// The traversal direction.
     pub direction: String,
-    /// Whether the related-object BFS ran.
+    /// Whether the walk to related objects ran.
     pub recurse: bool,
     /// Objects that directly matched the pattern, in `_sort_key` order.
     pub seeds: Vec<GrepObject>,
     /// Objects reachable from the seeds, in `(depth, _sort_key)` order.
     pub related: Vec<GrepObject>,
-    /// Reference edges among the visited objects.
+    /// Links among the visited objects.
     pub edges: Vec<GrepEdge>,
     /// Per-kind object counts, in first-seen order (seeds then related).
     pub summary: Vec<(String, usize)>,
@@ -262,10 +261,10 @@ fn extract_ip_networks(text: &str) -> Vec<Net> {
     out
 }
 
-/// Whether any IP / CIDR mentioned by `node` overlaps a seed network:
-/// identifier + header + body are searched together.
-fn node_matches_cidrs(node: &ObjectNode, seed_networks: &[Net]) -> bool {
-    let haystack = format!("{}\n{}\n{}", node.identifier, node.header, node.body);
+/// Whether any IP / CIDR mentioned by `stanza` overlaps a seed network:
+/// name + header + body are searched together.
+fn node_matches_cidrs(stanza: &Stanza<'_>, seed_networks: &[Net]) -> bool {
+    let haystack = format!("{}\n{}\n{}", stanza.name, stanza.header, stanza.body);
     for found in extract_ip_networks(&haystack) {
         for seed in seed_networks {
             if found.version() != seed.version() {
@@ -288,12 +287,12 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn matches(&self, node: &ObjectNode) -> bool {
+    fn matches(&self, stanza: &Stanza<'_>) -> bool {
         match self {
-            Matcher::Substring(p) => node.identifier.contains(p.as_str()),
-            Matcher::Regex(re) => re.is_match(&node.identifier),
-            Matcher::Cidr(nets) => node_matches_cidrs(node, nets),
-            Matcher::Exact(p) => node.identifier == *p,
+            Matcher::Substring(p) => stanza.name.contains(p.as_str()),
+            Matcher::Regex(re) => re.is_match(&stanza.name),
+            Matcher::Cidr(nets) => node_matches_cidrs(stanza, nets),
+            Matcher::Exact(p) => stanza.name == *p,
         }
     }
 }
@@ -336,19 +335,19 @@ fn build_matcher(
     Ok(Matcher::Substring(pattern.to_owned()))
 }
 
-fn to_grep_object(node: &ObjectNode, depth: usize, is_seed: bool) -> GrepObject {
+fn to_grep_object(stanza: &Stanza<'_>, depth: usize, is_seed: bool) -> GrepObject {
     GrepObject {
-        node_id: node.node_id.clone(),
-        uri: node.uri.clone(),
-        module: node.module.clone(),
-        object_type: node.object_type.clone(),
-        full_path: node.identifier.clone(),
-        kind: node.kind.map(str::to_owned),
-        header: node.header.clone(),
-        body: node.body.clone(),
+        node_id: stanza.id.clone(),
+        uri: stanza.file.clone(),
+        module: stanza.module.clone(),
+        object_type: stanza.object_type.clone(),
+        full_path: stanza.name.clone(),
+        kind: stanza.kind.map(str::to_owned),
+        header: stanza.header.clone(),
+        body: stanza.body.clone(),
         depth,
         is_seed,
-        range: node.range,
+        range: stanza.range,
     }
 }
 
@@ -498,13 +497,13 @@ pub struct GrepArgs<'a> {
     pub use_exact: bool,
     /// Traversal direction (`forward` / `reverse` / `both`).
     pub direction: &'a str,
-    /// Stop the BFS after this many hops (unbounded when `None`).
+    /// Stop the walk after this many links (unbounded when `None`).
     pub max_depth: Option<usize>,
     /// Cap the result at this many objects.
     pub max_nodes: usize,
     /// Embed each object's body in the text report.
     pub include_body: bool,
-    /// Walk the related-object BFS (skip it when `false`).
+    /// Walk to related objects (skip it when `false`).
     pub recurse: bool,
 }
 
@@ -543,75 +542,26 @@ fn validate_grep_args(args: &GrepArgs) -> Result<(), BigipError> {
     Ok(())
 }
 
-/// Per-node edge adjacency: node id → the edges touching it.
-type Adjacency<'a> = HashMap<&'a str, Vec<&'a ObjectEdge>>;
-
-/// Build the `(outgoing, incoming)` per-node edge adjacency for the graph.
-fn build_adjacency(graph: &ObjectGraph) -> (Adjacency<'_>, Adjacency<'_>) {
-    let mut outgoing: HashMap<&str, Vec<&ObjectEdge>> = HashMap::new();
-    let mut incoming: HashMap<&str, Vec<&ObjectEdge>> = HashMap::new();
-    for edge in &graph.edges {
-        outgoing
-            .entry(edge.source_id.as_str())
-            .or_default()
-            .push(edge);
-        incoming
-            .entry(edge.target_id.as_str())
-            .or_default()
-            .push(edge);
-    }
-    (outgoing, incoming)
-}
-
-/// BFS from the (already capped) seeds, returning depth-per-node (0 for seeds).
-/// Honours `direction`, `max_depth`, and the strict `max_nodes` cap.
-fn expand_bfs(
-    seed_ids: &[String],
-    args: &GrepArgs,
-    outgoing: &HashMap<&str, Vec<&ObjectEdge>>,
-    incoming: &HashMap<&str, Vec<&ObjectEdge>>,
-) -> HashMap<String, usize> {
-    let mut depths: HashMap<String, usize> = seed_ids.iter().map(|s| (s.clone(), 0)).collect();
-    if !args.recurse {
+/// The related objects of the (already capped) seeds, each with the fewest
+/// links from a seed. Honours `direction`, `max_depth`, and the `max_nodes`
+/// cap on seeds and related objects together.
+fn expand<'v>(seeds: &[Object<'v>], args: &GrepArgs) -> HashMap<Object<'v>, usize> {
+    let mut depths: HashMap<Object<'v>, usize> = HashMap::new();
+    if !args.recurse || seeds.len() >= args.max_nodes {
         return depths;
     }
-    // `compute_grep` always runs `validate_grep_args` (which rejects any
-    // direction not in `DIRECTIONS`) before calling this, so the parse cannot
-    // fail in practice; `Both` is a harmless fallback rather than a silent
-    // behaviour change if that invariant is ever loosened.
+    // `compute_grep` always runs `validate_grep_args` first, so the parse
+    // cannot fail; `Both` is a harmless fallback.
     let direction: GrepDirection = args.direction.parse().unwrap_or(GrepDirection::Both);
-    let mut queue: VecDeque<String> = seed_ids.iter().cloned().collect();
-    while let Some(nid) = queue.pop_front() {
-        if depths.len() >= args.max_nodes {
-            break;
-        }
-        let depth = depths[&nid];
-        if args.max_depth.is_some_and(|m| depth >= m) {
-            continue;
-        }
-        let mut neighbours: Vec<String> = Vec::new();
-        if direction.walks_forward()
-            && let Some(edges) = outgoing.get(nid.as_str())
-        {
-            for edge in edges {
-                neighbours.push(edge.target_id.clone());
-            }
-        }
-        if direction.walks_reverse()
-            && let Some(edges) = incoming.get(nid.as_str())
-        {
-            for edge in edges {
-                neighbours.push(edge.source_id.clone());
-            }
-        }
-        for neighbour in neighbours {
-            if depths.contains_key(&neighbour) {
-                continue;
-            }
-            depths.insert(neighbour.clone(), depth + 1);
-            queue.push_back(neighbour);
-            if depths.len() >= args.max_nodes {
-                break;
+    let seed_set: HashSet<Object<'v>> = seeds.iter().copied().collect();
+    for seed in seeds {
+        for walk in direction.walks() {
+            for (object, depth) in reach(*seed, *walk, args.max_depth) {
+                if seed_set.contains(&object) {
+                    continue;
+                }
+                let known = depths.entry(object).or_insert(depth);
+                *known = (*known).min(depth);
             }
         }
     }
@@ -637,115 +587,94 @@ fn build_summary(seeds: &[GrepObject], related: &[GrepObject]) -> Vec<(String, u
         .collect()
 }
 
-/// Collect the deduped edges whose endpoints are both in `visited`.
-fn collect_visible_edges(graph: &ObjectGraph, visited: &HashSet<&str>) -> Vec<GrepEdge> {
+/// The links among the visited objects, deduplicated.
+fn collect_visible_edges(sources: &Sources<'_>, visited: &[&Stanza<'_>]) -> Vec<GrepEdge> {
+    let ids: HashSet<&str> = visited.iter().map(|stanza| stanza.id.as_str()).collect();
     let mut edge_items: Vec<GrepEdge> = Vec::new();
-    let mut seen_edges: HashSet<(&str, &str, &str, &str)> = HashSet::new();
-    for edge in &graph.edges {
-        if !visited.contains(edge.source_id.as_str()) || !visited.contains(edge.target_id.as_str())
-        {
-            continue;
+    for stanza in visited {
+        for edge in sources.edges(stanza.object) {
+            if !ids.contains(edge.target.as_str()) {
+                continue;
+            }
+            edge_items.push(GrepEdge {
+                source_id: edge.source,
+                target_id: edge.target,
+                via_property: edge.field,
+                via_kind: edge.target_kind,
+            });
         }
-        let key = (
-            edge.source_id.as_str(),
-            edge.target_id.as_str(),
-            edge.via_property.as_str(),
-            edge.via_kind.as_str(),
-        );
-        if !seen_edges.insert(key) {
-            continue;
-        }
-        edge_items.push(GrepEdge {
-            source_id: edge.source_id.clone(),
-            target_id: edge.target_id.clone(),
-            via_property: edge.via_property.clone(),
-            via_kind: edge.via_kind.clone(),
-        });
     }
     edge_items
 }
 
-/// Find every BIG-IP object related to seeds whose identifiers match the
-/// pattern. `graph` must come from
-/// [`crate::graph::build_bigip_object_graph`] (built with the iRules dialect
-/// active, which the caller arranges). `source_uris` are the input URIs used
-/// only for the report header.
+/// Find every BIG-IP object related to seeds whose names match the pattern.
+/// `files` are the `(file, text)` pairs that the view was read from; their
+/// names head the report.
 ///
 /// # Errors
-/// Returns `Err` on an invalid direction, a non-positive `max_nodes`, a negative
-/// `max_depth`, or a bad regex / CIDR pattern.
+/// Returns `Err` on an invalid direction, a non-positive `max_nodes`, or a bad
+/// regex / CIDR pattern.
 pub fn compute_grep(
-    graph: &ObjectGraph,
-    source_uris: &[String],
+    view: &View,
+    files: &[(&str, &str)],
     args: &GrepArgs,
 ) -> Result<GrepReport, BigipError> {
     validate_grep_args(args)?;
 
     let matcher = build_matcher(args.pattern, args.use_regex, args.use_cidr, args.use_exact)?;
 
-    // Flatten nodes by id, in source order.
-    let mut all_nodes: HashMap<&str, &ObjectNode> = HashMap::new();
-    for (_uri, nodes) in &graph.nodes_by_uri {
-        for node in nodes {
-            all_nodes.insert(node.node_id.as_str(), node);
-        }
-    }
+    let sources = Sources::new(view, files);
+    let stanzas = sources.stanzas();
+    let by_object: HashMap<Object<'_>, &Stanza<'_>> = stanzas
+        .iter()
+        .map(|stanza| (stanza.object, stanza))
+        .collect();
 
-    let (outgoing, incoming) = build_adjacency(graph);
-
-    let sort_key = |nid: &str| -> (String, String) {
-        let node = all_nodes[nid];
-        (node.kind.unwrap_or("").to_owned(), node.identifier.clone())
+    let sort_key = |stanza: &Stanza<'_>| -> (String, String) {
+        (stanza.kind.unwrap_or("").to_owned(), stanza.name.clone())
     };
 
-    let mut seed_ids: Vec<String> = all_nodes
+    let mut seeds: Vec<&Stanza<'_>> = stanzas.iter().filter(|s| matcher.matches(s)).collect();
+    seeds.sort_by_key(|stanza| sort_key(stanza));
+
+    // Strict cap on total collected objects: truncate seeds before any walk.
+    seeds.truncate(args.max_nodes);
+
+    let seed_objects: Vec<Object<'_>> = seeds.iter().map(|stanza| stanza.object).collect();
+    let depths = expand(&seed_objects, args);
+
+    let seeds_list: Vec<GrepObject> = seeds
         .iter()
-        .filter(|(_, node)| matcher.matches(node))
-        .map(|(id, _)| (*id).to_owned())
-        .collect();
-    seed_ids.sort_by_key(|nid| sort_key(nid));
-
-    // Strict cap on total collected objects: truncate seeds before any BFS.
-    if seed_ids.len() > args.max_nodes {
-        seed_ids.truncate(args.max_nodes);
-    }
-
-    let depths = expand_bfs(&seed_ids, args, &outgoing, &incoming);
-
-    let seed_set: HashSet<&str> = seed_ids.iter().map(String::as_str).collect();
-
-    let mut sorted_seed_ids = seed_ids.clone();
-    sorted_seed_ids.sort_by_key(|nid| sort_key(nid));
-    let seeds_list: Vec<GrepObject> = sorted_seed_ids
-        .iter()
-        .map(|nid| to_grep_object(all_nodes[nid.as_str()], 0, true))
+        .map(|stanza| to_grep_object(stanza, 0, true))
         .collect();
 
-    let mut related_ids: Vec<String> = depths
-        .keys()
-        .filter(|nid| !seed_set.contains(nid.as_str()))
-        .cloned()
-        .collect();
-    related_ids.sort_by(|a, b| (depths[a], sort_key(a)).cmp(&(depths[b], sort_key(b))));
-    let related_list: Vec<GrepObject> = related_ids
+    let mut related: Vec<(&Stanza<'_>, usize)> = depths
         .iter()
-        .map(|nid| to_grep_object(all_nodes[nid.as_str()], depths[nid], false))
+        .filter_map(|(object, depth)| by_object.get(object).map(|stanza| (*stanza, *depth)))
+        .collect();
+    related.sort_by_key(|(stanza, depth)| (*depth, sort_key(stanza)));
+    related.truncate(args.max_nodes - seeds.len());
+    let related_list: Vec<GrepObject> = related
+        .iter()
+        .map(|(stanza, depth)| to_grep_object(stanza, *depth, false))
         .collect();
 
     let summary = build_summary(&seeds_list, &related_list);
 
-    let visited: HashSet<&str> = depths.keys().map(String::as_str).collect();
-    let edge_items = collect_visible_edges(graph, &visited);
+    let visited: Vec<&Stanza<'_>> = seeds
+        .iter()
+        .copied()
+        .chain(related.iter().map(|(stanza, _)| *stanza))
+        .collect();
+    let edge_items = collect_visible_edges(&sources, &visited);
 
-    let mut uris = source_uris.to_vec();
-    uris.sort();
     let meta = ReportMeta {
         pattern: args.pattern,
         use_regex: args.use_regex,
         use_cidr: args.use_cidr,
         direction: args.direction,
         recurse: args.recurse,
-        source_uris: uris,
+        source_uris: sources.file_names(),
     };
     let text_report = format_text_report(
         &meta,

@@ -1,6 +1,6 @@
-objects: 56 total
+objects: 28 total
   data-group     4
-  generic        28
+  generic        0
   monitor        1
   node           3
   persistence    2
@@ -26,8 +26,8 @@ iRule events:
   CLIENTSSL_HANDSHAKE              1
 
 most referenced:
-  /Common/my_tcp_profile                   8
-  /Common/my_http_monitor                  6
-  /Common/my_clientssl                     6
+  /Common/my_tcp_profile                   4
+  /Common/my_http_monitor                  3
+  /Common/web_pool                         3
 
 orphans (no inbound references): 3

@@ -1,57 +1,41 @@
 // Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
 // SPDX-License-Identifier: MIT
 
-//! Differential tests for the graph's **pilot value-spec edge path**
-//! (`references_via_spec` dispatch) across every reference-producing pilot spec:
-//! `ListSpec(ObjectRefSpec)` (`rules`/`policies`/`vlans`/firewall lists),
-//! `Profile`/`Persistence` attachments, `MonitorExpressionSpec`, `SnatModeSpec`,
-//! `CertKeyChainSpec`, and `FirewallRuleSpec`.
-//!
-//! The fixture exercises pilot-only edges (`policies`/`vlans`/`persist`, whose
-//! legacy references are cleared) plus the compound specs (monitor min-of, SNAT
-//! pool, cert-key-chain, firewall source/destination lists). The graph
-//! reproduces the expected edge set exactly. Self-contained — no external
-//! fixture generator at test time.
+//! Links in compound property values: `rules` / `policies` / `vlans` lists,
+//! profile and persistence attachments, a `min 1 of` monitor rule, a SNAT
+//! pool, a client SSL certificate key chain, and firewall rule source and
+//! destination lists. The links match the expected set exactly.
+//! Self-contained.
 
-use bigip_conf::graph::{GraphContext, build_bigip_object_graph};
-use bigip_conf::parser::parse_bigip_conf;
+use bigip_conf::graph::export_graph;
+use bigip_conf_tree::objects::read_view;
+
+use super::graph_edges::edge_lines;
 
 #[test]
 fn graph_pilot_edges() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let source = std::fs::read_to_string(format!("{dir}/graph_pilot.conf")).expect("read config");
     let golden = std::fs::read_to_string(format!("{dir}/graph_pilot.golden.tsv")).expect("golden");
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
+    let export = export_graph(&view, &files, "json", &[], false, None).expect("export");
 
-    let cfg = parse_bigip_conf(&source, "Common");
-    let uri = "test://config".to_owned();
-    let sources = [(uri.clone(), source)];
-    let configs = [(uri, &cfg)];
-
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&sources, &configs, &ctx);
-
-    let got: Vec<String> = graph
-        .edges
-        .iter()
-        .map(|e| {
-            format!(
-                "{}\t{}\t{}\t{}",
-                e.source_id, e.target_id, e.via_property, e.via_kind
-            )
-        })
-        .collect();
+    let got = edge_lines(&export.text);
     let want: Vec<&str> = golden.lines().collect();
+    assert_eq!(got, want, "graph edges differ from the expected set");
 
-    // Exact ordered comparison — including the pilot-only
-    // `policies`/`vlans`/`persist` edges the legacy path can't emit.
-    assert_eq!(got, want, "pilot graph edges differ from the expected set");
+    let has = |needle: &str| got.iter().any(|edge| edge.contains(needle));
+    assert!(has("\tpersist\tltm_persistence_cookie"), "persist");
+    assert!(has("\tvlans\tnet_vlan"), "vlans");
+    assert!(has("\tpolicies\tltm_policy"), "policies");
     assert!(
-        got.iter()
-            .any(|e| e.contains("\tpersist\tltm_persistence_cookie")),
-        "pilot persist"
+        has("\tmonitor\tltm_monitor_https"),
+        "second monitor of a rule"
     );
+    assert!(has("\tcert-key-chain\t"), "certificate key chain");
     assert!(
-        got.iter().any(|e| e.contains("\tvlans\tnet_vlan")),
-        "pilot vlans"
+        has("\trules\tsecurity_firewall_address_list"),
+        "firewall list"
     );
 }

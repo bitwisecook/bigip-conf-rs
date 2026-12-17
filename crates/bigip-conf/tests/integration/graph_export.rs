@@ -5,49 +5,45 @@
 //! against captured expected output on a fixture (so the serialised text
 //! matches exactly).
 
-use bigip_conf::graph::{GraphContext, build_bigip_object_graph, export_graph};
-use bigip_conf::parser::parse_bigip_conf;
+use bigip_conf::graph::export_graph;
+use bigip_conf_tree::objects::read_view;
+
+fn source() -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    std::fs::read_to_string(format!("{dir}/graph_export.conf")).expect("read config")
+}
 
 #[test]
 fn graph_export() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    let source = std::fs::read_to_string(format!("{dir}/graph_export.conf")).expect("read config");
-    let cfg = parse_bigip_conf(&source, "Common");
-    let uri = "test://config".to_owned();
-    let sources = [(uri.clone(), source)];
-    let configs = [(uri, &cfg)];
-
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&sources, &configs, &ctx);
+    let source = source();
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
 
     for fmt in ["dot", "json", "mermaid"] {
         let want = std::fs::read_to_string(format!("{dir}/graph_export.{fmt}.golden"))
             .expect("read golden");
-        let export = export_graph(&graph, fmt, &[], false, None).expect("export");
+        let export = export_graph(&view, &files, fmt, &[], false, None).expect("export");
         assert_eq!(
             export.text, want,
             "{fmt} export differs from the expected fixture"
         );
         assert_eq!(export.node_count, 5, "{fmt} node_count");
-        assert_eq!(export.edge_count, 8, "{fmt} edge_count");
+        // The pool's monitor, the nodes of its two members, and the virtual's pool.
+        assert_eq!(export.edge_count, 4, "{fmt} edge_count");
     }
 }
 
 #[test]
 fn graph_export_seeded_subgraph() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-    let source = std::fs::read_to_string(format!("{dir}/graph_export.conf")).expect("read config");
-    let cfg = parse_bigip_conf(&source, "Common");
-    let uri = "test://config".to_owned();
-    let sources = [(uri.clone(), source)];
-    let configs = [(uri, &cfg)];
+    let source = source();
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
 
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&sources, &configs, &ctx);
-
-    // BFS from the virtual, depth 1 → the virtual and its pool, in visit order.
+    // One link from the virtual: the virtual and its pool, in walk order.
     let seeds = ["/Common/web_vs".to_owned()];
-    let export = export_graph(&graph, "json", &seeds, false, Some(1)).expect("export");
+    let export = export_graph(&view, &files, "json", &seeds, false, Some(1)).expect("export");
     let want = std::fs::read_to_string(format!("{dir}/graph_export_seed.json.golden"))
         .expect("read golden");
     assert_eq!(
@@ -55,12 +51,25 @@ fn graph_export_seeded_subgraph() {
         "seeded subgraph export differs from the expected fixture"
     );
     assert_eq!(export.node_count, 2);
-    assert_eq!(export.edge_count, 2);
+    assert_eq!(export.edge_count, 1);
+
+    // Two links reach the monitor, and the nodes through the pool's members.
+    let export = export_graph(&view, &files, "json", &seeds, false, Some(2)).expect("export");
+    assert_eq!(export.node_count, 5);
+
+    // In reverse, a node leads back to the pool and the virtual.
+    let seeds = ["/Common/web1".to_owned()];
+    let export = export_graph(&view, &files, "mermaid", &seeds, true, None).expect("export");
+    assert_eq!(export.node_count, 3);
+    assert!(
+        export.text.contains("[\"/Common/web_vs\"]"),
+        "{}",
+        export.text
+    );
 }
 
 #[test]
 fn graph_export_rejects_unknown_format() {
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&[], &[], &ctx);
-    assert!(export_graph(&graph, "svg", &[], false, None).is_err());
+    let view = read_view("test", &[]).expect("view").view;
+    assert!(export_graph(&view, &[], "svg", &[], false, None).is_err());
 }

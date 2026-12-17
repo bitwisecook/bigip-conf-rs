@@ -1,56 +1,57 @@
 // Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
 // SPDX-License-Identifier: MIT
 
-//! Differential tests for the BIG-IP graph **node** extraction via
-//! `build_objects_for_source`.
-//!
-//! Builds nodes for a representative `bigip.conf` and asserts each node's
-//! identity, resolved kind, byte offsets, and source range match a golden
-//! captured from the graph builder. Self-contained — no external fixture
-//! generator at test time.
+//! The stanzas of a representative `bigip.conf`, as `compute_grep` reports
+//! them: each one's identity, registry kind, header, source range and id
+//! match a golden. Self-contained.
 
-use bigip_conf::graph::{GraphContext, build_objects_for_source};
+use bigip_conf::grep::{GrepArgs, compute_grep};
+use bigip_conf_tree::objects::read_view;
 
 #[test]
 fn graph_nodes() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let source = std::fs::read_to_string(format!("{dir}/bigip.conf")).expect("read config");
     let golden = std::fs::read_to_string(format!("{dir}/graph_nodes.golden.tsv")).expect("golden");
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
 
-    let ctx = GraphContext::new();
-    let mut nodes = build_objects_for_source("test://config", &source, &ctx);
-    nodes.sort_by_key(|n| n.start_offset);
+    // An empty pattern matches every name.
+    let args = GrepArgs {
+        pattern: "",
+        recurse: false,
+        max_nodes: 10_000,
+        ..GrepArgs::default()
+    };
+    let mut objects = compute_grep(&view, &files, &args).expect("grep").seeds;
+    objects.sort_by_key(|o| (o.range.start.line, o.range.start.character));
 
     let expected: Vec<&str> = golden.lines().collect();
-    assert_eq!(
-        nodes.len(),
-        expected.len(),
-        "node count differs: got {}, want {}",
-        nodes.len(),
-        expected.len()
-    );
+    assert_eq!(objects.len(), expected.len(), "object count differs");
 
-    for (node, want) in nodes.iter().zip(expected) {
+    for (object, want) in objects.iter().zip(expected) {
         let f: Vec<&str> = want.split('\t').collect();
         let got = [
-            node.module.clone(),
-            node.object_type.clone(),
-            node.identifier.clone(),
-            node.kind.unwrap_or("-").to_owned(),
-            node.start_offset.to_string(),
-            node.end_offset.to_string(),
-            node.header_start_offset.to_string(),
-            node.range.start.line.to_string(),
-            node.range.start.character.to_string(),
-            node.range.end.line.to_string(),
-            node.range.end.character.to_string(),
-            node.node_id.clone(),
+            object.module.clone(),
+            object.object_type.clone(),
+            object.full_path.clone(),
+            object.kind.clone().unwrap_or_else(|| "-".to_owned()),
+            object.header.clone(),
+            object.range.start.line.to_string(),
+            object.range.start.character.to_string(),
+            object.range.end.line.to_string(),
+            object.range.end.character.to_string(),
+            object.node_id.clone(),
         ];
         assert_eq!(
             got.as_slice(),
             f.as_slice(),
-            "node mismatch for {:?}",
-            node.node_id
+            "object mismatch for {:?}",
+            object.node_id
         );
+        // The body is the text between the outer braces.
+        let text = &source[source.find(&object.header).expect("header")..];
+        assert!(text[object.header.len()..].trim_start().starts_with('{'));
+        assert!(text.contains(&object.body));
     }
 }

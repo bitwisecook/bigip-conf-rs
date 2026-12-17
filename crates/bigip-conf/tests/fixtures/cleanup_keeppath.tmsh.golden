@@ -10,6 +10,6 @@
 # topological: referencing objects are deleted before the
 # objects they reference, so tmsh accepts each command in turn.
 
-delete ltm data-group internal /Common/unused_datagroup
-delete ltm persistence source-addr /Common/my_source_persist
 delete ltm pool /Common/empty_pool
+delete ltm persistence source-addr /Common/my_source_persist
+delete ltm data-group internal /Common/unused_datagroup

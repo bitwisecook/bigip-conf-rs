@@ -4,15 +4,14 @@
 //! Aggregate statistics for one or more BIG-IP configs (powers `f5 stats` /
 //! `summary`).
 //!
-//! Counts come off the parsed [`BigipConfig`] tables and the reference graph
-//! ([`crate::graph`]); nothing here re-parses the source.
+//! Counts come off the objects of a view and the text of the files it was read
+//! from; links come from the view.
 
 use std::collections::HashMap;
 
-use tcl_registry::bigip::default_registry;
+use bigip_object::{Kind, View};
 
-use crate::graph::{ObjectGraph, ObjectNode};
-use crate::parser::driver::BigipConfig;
+use crate::graph::{Sources, registry_kind, split_kind};
 
 /// Aggregate stats over a set of configs.
 /// Count maps keep insertion order so the JSON preserves that key order.
@@ -25,9 +24,9 @@ pub struct StatsReport {
     pub irule_loc: Vec<(String, usize)>,
     /// `(event, count)` in first-seen order.
     pub irule_event_histogram: Vec<(String, usize)>,
-    /// Top-N most-referenced `(identifier, incoming_edges)`.
+    /// Top-N most-referenced `(identifier, incoming_links)`.
     pub top_referenced: Vec<(String, usize)>,
-    /// Count of non-root, deletable-eligible nodes with zero inbound refs.
+    /// Count of non-root, deletable objects that nothing links to.
     pub orphan_count: usize,
     /// Sum of [`Self::object_counts`].
     pub total_objects: usize,
@@ -35,30 +34,22 @@ pub struct StatsReport {
     pub text_report: String,
 }
 
-/// Whether `kind` is a keep-graph root: `ltm_virtual` or any GTM wide-IP.
+/// Whether `kind` is a root of the cleanup: an LTM virtual server or any GTM
+/// wide IP.
 #[must_use]
-pub fn is_root_kind(kind: Option<&str>) -> bool {
-    matches!(kind, Some("ltm_virtual")) || kind.is_some_and(|k| k.starts_with("gtm_wideip"))
+pub fn is_root_kind(kind: &Kind) -> bool {
+    matches!(kind.as_str(), "ltm virtual" | "gtm wideip") || kind.is(&Kind::new("gtm wideip *"))
 }
 
-/// Every `ltm`/`gtm` kind eligible for cleanup: module-scoped, minus the
-/// never-delete kinds and the roots.
+/// Whether the cleanup may delete objects of `kind`: an `ltm` or `gtm` kind
+/// that the registry knows, other than a root or a virtual address.
 #[must_use]
-pub fn deletable_kinds() -> std::collections::HashSet<&'static str> {
-    const NEVER_DELETE: [&str; 2] = ["ltm_virtual", "ltm_virtual_address"];
-    let reg = default_registry();
-    let mut eligible = std::collections::HashSet::new();
-    for spec in reg.specs() {
-        let kind = spec.kind_spec.kind;
-        if !matches!(spec.kind_spec.module, Some("ltm" | "gtm")) {
-            continue;
-        }
-        if NEVER_DELETE.contains(&kind) || is_root_kind(Some(kind)) {
-            continue;
-        }
-        eligible.insert(kind);
-    }
-    eligible
+pub fn is_deletable_kind(kind: &Kind) -> bool {
+    let (module, _) = split_kind(kind);
+    matches!(module, "ltm" | "gtm")
+        && kind.as_str() != "ltm virtual-address"
+        && !is_root_kind(kind)
+        && registry_kind(kind).is_some()
 }
 
 fn count_irule_lines(body: &str) -> usize {
@@ -116,99 +107,85 @@ impl OrderedCounter {
     }
 }
 
-/// Compute the statistics report over `graph` + `configs`.
+/// The categories of the object counts, each with its kinds.
+const CATEGORIES: [(&str, &str); 9] = [
+    ("pool", "ltm pool"),
+    ("virtual", "ltm virtual"),
+    ("node", "ltm node"),
+    ("profile", "ltm profile *"),
+    ("monitor", "ltm monitor *"),
+    ("data-group", "ltm data-group *"),
+    ("snatpool", "ltm snatpool"),
+    ("persistence", "ltm persistence *"),
+    ("rule", "ltm rule"),
+];
+
+/// Compute the statistics report over a view. `files` are the `(file, text)`
+/// pairs that the view was read from.
 #[must_use]
-pub fn compute_stats(
-    graph: &ObjectGraph,
-    configs: &[(String, &BigipConfig)],
-    top_n: usize,
-) -> StatsReport {
-    // Object counts from the typed tables + generic objects.
-    let mut table_counts: HashMap<&str, usize> = HashMap::new();
+pub fn compute_stats(view: &View, files: &[(&str, &str)], top_n: usize) -> StatsReport {
+    let sources = Sources::new(view, files);
+    let stanzas = sources.stanzas();
+
+    // Object counts by category; every other object is generic.
+    let categories: Vec<(&str, Kind)> = CATEGORIES
+        .iter()
+        .map(|(name, kind)| (*name, Kind::new(kind)))
+        .collect();
+    let mut counts = vec![0usize; categories.len()];
     let mut generic = 0usize;
-    for (_uri, cfg) in configs {
-        for p in &cfg.objects {
-            *table_counts.entry(p.table_name).or_default() += 1;
+    for stanza in &stanzas {
+        let kind = stanza.object.kind();
+        match categories.iter().position(|(_, family)| kind.is(family)) {
+            Some(at) => counts[at] += 1,
+            None => generic += 1,
         }
-        generic += cfg.generic_objects.len();
     }
-    let object_counts: Vec<(String, usize)> = [
-        ("pool", "pools"),
-        ("virtual", "virtual_servers"),
-        ("node", "nodes"),
-        ("profile", "profiles"),
-        ("monitor", "monitors"),
-        ("data-group", "data_groups"),
-        ("snatpool", "snat_pools"),
-        ("persistence", "persistence"),
-        ("rule", "rules"),
-    ]
-    .into_iter()
-    .map(|(cat, table)| {
-        (
-            cat.to_owned(),
-            table_counts.get(table).copied().unwrap_or(0),
-        )
-    })
-    .chain(std::iter::once(("generic".to_owned(), generic)))
-    .collect();
+    let object_counts: Vec<(String, usize)> = categories
+        .iter()
+        .zip(counts)
+        .map(|((name, _), count)| ((*name).to_owned(), count))
+        .chain(std::iter::once(("generic".to_owned(), generic)))
+        .collect();
 
-    // Partition breakdown over pool / virtual / node paths, in config order.
+    // Partition breakdown over pool / virtual / node names, in source order.
     let mut partition_counter = OrderedCounter::default();
-    for (_uri, cfg) in configs {
-        for table in ["pools", "virtual_servers", "nodes"] {
-            for p in cfg.objects.iter().filter(|p| p.table_name == table) {
-                partition_counter.add(&partition_of(&p.full_path));
-            }
+    for family in ["ltm pool", "ltm virtual", "ltm node"] {
+        let family = Kind::new(family);
+        for stanza in stanzas.iter().filter(|s| *s.object.kind() == family) {
+            partition_counter.add(&partition_of(&stanza.name));
         }
     }
 
-    // iRule LOC + event histogram from the `ltm rule` graph nodes (the `rules`
-    // table), in source order.
+    // iRule lines and events, in source order.
     let mut irule_loc: Vec<(String, usize)> = Vec::new();
     let mut irule_events = OrderedCounter::default();
-    for node in all_nodes(graph) {
-        if node.module != "ltm" || node.object_type != "rule" {
-            continue;
-        }
-        irule_loc.push((node.identifier.clone(), count_irule_lines(&node.body)));
-        for block in tcl_irules::when_blocks(&node.body) {
+    let rule = Kind::new("ltm rule");
+    for stanza in stanzas.iter().filter(|s| *s.object.kind() == rule) {
+        irule_loc.push((stanza.name.clone(), count_irule_lines(&stanza.body)));
+        for block in tcl_irules::when_blocks(&stanza.body) {
             irule_events.add(&block.event);
         }
     }
 
-    // Incoming-edge counts for top-referenced + orphans.
-    let mut incoming = OrderedCounter::default();
-    for edge in &graph.edges {
-        incoming.add(&edge.target_id);
-    }
-    let by_id: HashMap<&str, &ObjectNode> =
-        all_nodes(graph).map(|n| (n.node_id.as_str(), n)).collect();
+    // Links to each object, for the most referenced and the orphans.
+    let incoming: Vec<usize> = stanzas
+        .iter()
+        .map(|stanza| stanza.object.used_by().count())
+        .collect();
+    let mut ranked: Vec<usize> = (0..stanzas.len()).filter(|&i| incoming[i] > 0).collect();
+    ranked.sort_by_key(|&i| std::cmp::Reverse(incoming[i])); // stable: ties keep source order
+    let top_referenced: Vec<(String, usize)> = ranked
+        .into_iter()
+        .take(top_n)
+        .map(|i| (stanzas[i].name.clone(), incoming[i]))
+        .collect();
 
-    let mut top_referenced: Vec<(String, usize)> = Vec::new();
-    for (node_id, count) in incoming.most_common() {
-        if let Some(node) = by_id.get(node_id.as_str()) {
-            top_referenced.push((node.identifier.clone(), count));
-            if top_referenced.len() >= top_n {
-                break;
-            }
-        }
-    }
-
-    let deletable = deletable_kinds();
-    let mut orphan_count = 0usize;
-    for node in all_nodes(graph) {
-        if is_root_kind(node.kind) {
-            continue;
-        }
-        let Some(kind) = node.kind else { continue };
-        if !deletable.contains(kind) {
-            continue;
-        }
-        if incoming.counts.get(&node.node_id).copied().unwrap_or(0) == 0 {
-            orphan_count += 1;
-        }
-    }
+    let orphan_count = stanzas
+        .iter()
+        .zip(&incoming)
+        .filter(|(stanza, count)| **count == 0 && is_deletable_kind(stanza.object.kind()))
+        .count();
 
     let partition_counts = partition_counter.into_pairs();
     let irule_event_histogram = irule_events.most_common();
@@ -234,13 +211,6 @@ pub fn compute_stats(
         total_objects,
         text_report,
     }
-}
-
-fn all_nodes(graph: &ObjectGraph) -> impl Iterator<Item = &ObjectNode> {
-    graph
-        .nodes_by_uri
-        .iter()
-        .flat_map(|(_uri, nodes)| nodes.iter())
 }
 
 /// Borrowed inputs for [`format_text`]; bundled to keep the arg count low.
@@ -377,20 +347,20 @@ mod tests {
 
     #[test]
     fn is_root_kind_matches_virtual_and_wideip() {
-        // Cleanup roots are the LTM virtual and any GTM wide-IP kind;
-        // everything else, and None, is a non-root.
-        assert!(is_root_kind(Some("ltm_virtual")));
-        assert!(is_root_kind(Some("gtm_wideip")));
-        assert!(is_root_kind(Some("gtm_wideip_a")));
-        assert!(!is_root_kind(Some("ltm_pool")));
-        assert!(!is_root_kind(None));
+        // Cleanup roots are the LTM virtual and any GTM wide IP kind.
+        assert!(is_root_kind(&Kind::new("ltm virtual")));
+        assert!(is_root_kind(&Kind::new("gtm wideip")));
+        assert!(is_root_kind(&Kind::new("gtm wideip a")));
+        assert!(!is_root_kind(&Kind::new("ltm pool")));
     }
 
     #[test]
-    fn deletable_kinds_excludes_roots_and_never_delete() {
-        let kinds = deletable_kinds();
-        assert!(!kinds.is_empty());
-        assert!(!kinds.contains("ltm_virtual")); // a root
-        assert!(!kinds.contains("ltm_virtual_address")); // never-delete
+    fn deletable_kinds_exclude_roots_and_virtual_addresses() {
+        assert!(is_deletable_kind(&Kind::new("ltm pool")));
+        assert!(is_deletable_kind(&Kind::new("ltm monitor http")));
+        assert!(!is_deletable_kind(&Kind::new("ltm virtual"))); // a root
+        assert!(!is_deletable_kind(&Kind::new("ltm virtual-address")));
+        assert!(!is_deletable_kind(&Kind::new("net vlan"))); // not ltm or gtm
+        assert!(!is_deletable_kind(&Kind::new("ltm pool members"))); // a part
     }
 }

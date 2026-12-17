@@ -4,24 +4,18 @@
 //! Byte-stable fixtures for `compute_stats` (text report + JSON), checked
 //! against captured expected output on a realistic `bigip.conf`. Self-contained.
 
-use bigip_conf::graph::{GraphContext, build_bigip_object_graph};
-use bigip_conf::parser::parse_bigip_conf;
 use bigip_conf::stats::{compute_stats, report_to_json};
+use bigip_conf_tree::objects::read_view;
 
 #[test]
 fn stats() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     let source = std::fs::read_to_string(format!("{dir}/bigip.conf")).expect("read config");
-    let cfg = parse_bigip_conf(&source, "Common");
-    let uri = "test://config".to_owned();
-    let sources = [(uri.clone(), source)];
-    let configs = [(uri, &cfg)];
-
-    let ctx = GraphContext::new();
-    let graph = build_bigip_object_graph(&sources, &configs, &ctx);
+    let files = [("test://config", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
 
     for top in [10usize, 3] {
-        let report = compute_stats(&graph, &configs, top);
+        let report = compute_stats(&view, &files, top);
 
         let mut text = report.text_report.clone();
         if !text.ends_with('\n') {
