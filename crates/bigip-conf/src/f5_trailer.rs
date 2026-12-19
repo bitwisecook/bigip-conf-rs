@@ -122,20 +122,16 @@ pub fn load_schema_overlay(text: &str) -> Result<SchemaOverlay, crate::error::Bi
     let doc = schema_toml::parse(text)?;
     let mut overlay = SchemaOverlay::default();
     for entry in &doc.legacy {
-        let type_ = entry.int_into::<u8>("type")?;
-        let version = entry.int_into::<u8>("version")?;
-        let length = entry.int_into::<usize>("length")?;
-        overlay
-            .legacy
-            .insert((type_, version, length), entry.ip_fields()?);
+        overlay.legacy.insert(
+            (entry.type_, entry.version, entry.length),
+            entry.ip_fields()?,
+        );
     }
     for entry in &doc.dpt {
-        let provider = entry.int_into::<u16>("provider")?;
-        let type_ = entry.int_into::<u16>("type")?;
-        let version = entry.int_into::<u16>("version")?;
-        overlay
-            .dpt
-            .insert((provider, type_, version), entry.ip_fields()?);
+        overlay.dpt.insert(
+            (entry.provider, entry.type_, entry.version),
+            entry.ip_fields()?,
+        );
     }
     Ok(overlay)
 }
@@ -451,190 +447,80 @@ pub fn schema_summary_with(overlay: &SchemaOverlay) -> SchemaSummary {
     }
 }
 
-/// Hand-parser for the small `--schema` TOML overlay format. The codebase
-/// keeps its config readers dependency-free (see `redact::toml_lite`); this is
-/// the schema-overlay analogue, covering integer keys and an `ip_fields` array
-/// of inline `{ offset = N, kind = "…" }` tables (which may span lines). A `#`
-/// begins a line comment.
+/// The `--schema` TOML overlay, read with the `toml` crate.
 mod schema_toml {
     use super::IpKind;
     use crate::error::BigipError;
-    use std::collections::HashMap;
+    use serde::Deserialize;
 
-    #[derive(Default)]
-    pub struct Entry {
-        ints: HashMap<String, i64>,
-        fields: Vec<(usize, String)>,
+    /// One `ip_fields` item: `{ offset = N, kind = "…" }`.
+    #[derive(Deserialize)]
+    struct Field {
+        offset: usize,
+        kind: String,
     }
 
-    impl Entry {
-        pub fn int(&self, key: &str) -> Result<i64, BigipError> {
-            self.ints
-                .get(key)
-                .copied()
-                .ok_or_else(|| BigipError::schema(format!("schema: entry missing `{key}`")))
-        }
-
-        /// Fetch an integer key and convert it into a narrower type, erroring
-        /// cleanly when the value is out of range.
-        pub fn int_into<T: TryFrom<i64>>(&self, key: &str) -> Result<T, BigipError> {
-            T::try_from(self.int(key)?)
-                .map_err(|_| BigipError::schema(format!("schema: `{key}` value is out of range")))
-        }
-
-        pub fn ip_fields(&self) -> Result<Vec<(usize, IpKind)>, BigipError> {
-            let mut out = Vec::with_capacity(self.fields.len());
-            for (offset, kind) in &self.fields {
-                let parsed = IpKind::parse(kind).ok_or_else(|| {
-                    BigipError::schema(format!("schema: unknown ip_fields kind '{kind}'"))
-                })?;
-                out.push((*offset, parsed));
-            }
-            Ok(out)
-        }
+    /// One `[[legacy]]` entry.
+    #[derive(Deserialize)]
+    pub struct Legacy {
+        #[serde(rename = "type")]
+        pub type_: u8,
+        pub version: u8,
+        pub length: usize,
+        #[serde(default)]
+        ip_fields: Vec<Field>,
     }
 
-    #[derive(Default)]
+    /// One `[[dpt]]` entry.
+    #[derive(Deserialize)]
+    pub struct Dpt {
+        pub provider: u16,
+        #[serde(rename = "type")]
+        pub type_: u16,
+        pub version: u16,
+        #[serde(default)]
+        ip_fields: Vec<Field>,
+    }
+
+    /// The overlay document.
+    #[derive(Deserialize)]
     pub struct Doc {
-        pub legacy: Vec<Entry>,
-        pub dpt: Vec<Entry>,
+        #[serde(default)]
+        pub legacy: Vec<Legacy>,
+        #[serde(default)]
+        pub dpt: Vec<Dpt>,
     }
 
-    fn strip_comment(line: &str) -> &str {
-        line.find('#').map_or(line, |i| &line[..i])
+    fn ip_fields(fields: &[Field]) -> Result<Vec<(usize, IpKind)>, BigipError> {
+        fields
+            .iter()
+            .map(|field| {
+                IpKind::parse(&field.kind)
+                    .map(|kind| (field.offset, kind))
+                    .ok_or_else(|| {
+                        BigipError::schema(format!(
+                            "schema: unknown ip_fields kind '{}'",
+                            field.kind
+                        ))
+                    })
+            })
+            .collect()
     }
 
-    /// Collapse the document into logical lines, joining a value whose `[`
-    /// array spans multiple physical lines.
-    fn logical_lines(text: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut buf = String::new();
-        let mut depth: i32 = 0;
-        for raw in text.lines() {
-            let line = strip_comment(raw);
-            if depth > 0 {
-                buf.push(' ');
-                buf.push_str(line.trim());
-            } else {
-                line.trim().clone_into(&mut buf);
-            }
-            depth += i32::try_from(line.matches('[').count()).unwrap_or(0)
-                - i32::try_from(line.matches(']').count()).unwrap_or(0);
-            if depth <= 0 {
-                if !buf.is_empty() {
-                    out.push(std::mem::take(&mut buf));
-                }
-                buf.clear();
-                depth = 0;
-            }
+    impl Legacy {
+        pub fn ip_fields(&self) -> Result<Vec<(usize, IpKind)>, BigipError> {
+            ip_fields(&self.ip_fields)
         }
-        if !buf.trim().is_empty() {
-            out.push(buf.trim().to_owned());
-        }
-        out
     }
 
-    fn parse_ip_fields(val: &str) -> Result<Vec<(usize, String)>, BigipError> {
-        let inner = val
-            .trim()
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .ok_or_else(|| {
-                BigipError::schema(format!("schema: ip_fields must be an array: {val}"))
-            })?;
-        let mut out = Vec::new();
-        for chunk in inner.split('}') {
-            let chunk = chunk.trim().trim_start_matches(',').trim();
-            if chunk.is_empty() {
-                continue;
-            }
-            let table = chunk.trim_start_matches('{').trim();
-            let mut offset: Option<usize> = None;
-            let mut kind: Option<String> = None;
-            for kv in table.split(',') {
-                let kv = kv.trim();
-                if kv.is_empty() {
-                    continue;
-                }
-                let (k, v) = kv.split_once('=').ok_or_else(|| {
-                    BigipError::schema(format!("schema: bad ip_fields entry: {kv}"))
-                })?;
-                // registry-axis-ok: irreducible — the keys of the data schema's
-                // `ip_fields` table, not a Tcl command word: `offset` coincides
-                // with `grapheme`'s subcommand by spelling only; until never
-                match k.trim() {
-                    "offset" => {
-                        offset = Some(v.trim().parse().map_err(|_| {
-                            BigipError::schema(format!("schema: bad offset: {}", v.trim()))
-                        })?);
-                    }
-                    "kind" => kind = Some(v.trim().trim_matches('"').to_owned()),
-                    other => {
-                        return Err(BigipError::schema(format!(
-                            "schema: unknown ip_fields key `{other}`"
-                        )));
-                    }
-                }
-            }
-            out.push((
-                offset.ok_or_else(|| {
-                    BigipError::schema("schema: ip_fields entry missing `offset`")
-                })?,
-                kind.ok_or_else(|| BigipError::schema("schema: ip_fields entry missing `kind`"))?,
-            ));
+    impl Dpt {
+        pub fn ip_fields(&self) -> Result<Vec<(usize, IpKind)>, BigipError> {
+            ip_fields(&self.ip_fields)
         }
-        Ok(out)
     }
 
     pub fn parse(text: &str) -> Result<Doc, BigipError> {
-        let mut doc = Doc::default();
-        // `0 = legacy`, `1 = dpt`, `-1 = none yet`.
-        let mut section: i8 = -1;
-        let mut current: Option<Entry> = None;
-
-        let flush = |section: i8, current: &mut Option<Entry>, doc: &mut Doc| {
-            if let Some(entry) = current.take() {
-                match section {
-                    0 => doc.legacy.push(entry),
-                    1 => doc.dpt.push(entry),
-                    _ => {}
-                }
-            }
-        };
-
-        for line in logical_lines(text) {
-            if line == "[[legacy]]" {
-                flush(section, &mut current, &mut doc);
-                section = 0;
-                current = Some(Entry::default());
-                continue;
-            }
-            if line == "[[dpt]]" {
-                flush(section, &mut current, &mut doc);
-                section = 1;
-                current = Some(Entry::default());
-                continue;
-            }
-            let (key, val) = line
-                .split_once('=')
-                .ok_or_else(|| BigipError::schema(format!("schema: cannot parse line: {line}")))?;
-            let (key, val) = (key.trim(), val.trim());
-            let entry = current.as_mut().ok_or_else(|| {
-                BigipError::schema(format!(
-                    "schema: `{key}` outside a [[legacy]]/[[dpt]] table"
-                ))
-            })?;
-            if key == "ip_fields" {
-                entry.fields = parse_ip_fields(val)?;
-            } else {
-                let n: i64 = val.parse().map_err(|_| {
-                    BigipError::schema(format!("schema: `{key}` is not an integer: {val}"))
-                })?;
-                entry.ints.insert(key.to_owned(), n);
-            }
-        }
-        flush(section, &mut current, &mut doc);
-        Ok(doc)
+        toml::from_str(text).map_err(|error| BigipError::schema(format!("schema: {error}")))
     }
 }
 
