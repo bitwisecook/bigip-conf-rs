@@ -3,11 +3,22 @@
 
 //! Packet/byte decoding: pcap iteration, L3/L4 parsing, HTTP/TLS peek, F5
 //! trailer.
+//!
+//! Libraries decode the standard formats: `pcap-parser` the capture files,
+//! `etherparse` the IP / TCP / UDP headers, `httparse` the HTTP heads and
+//! `tls-parser` the TLS `ClientHello`. The F5 trailer has no library and is
+//! decoded here.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use etherparse::{IpNumber, Ipv4HeaderSlice, Ipv6HeaderSlice, TcpHeaderSlice, UdpHeaderSlice};
 use indexmap::IndexMap;
-use pcap_parser::pcap::{parse_pcap_frame, parse_pcap_frame_be, parse_pcap_header};
+use pcap_parser::{parse_pcap_frame, parse_pcap_frame_be, parse_pcap_header};
+use tls_parser::{
+    SNIType, TlsExtension, TlsHandshakeType, TlsRecordType, TlsVersion,
+    parse_tls_extension_sni_content, parse_tls_extension_unknown, parse_tls_handshake_client_hello,
+    parse_tls_record_header,
+};
 
 use super::model::{Flow, FlowKey};
 use crate::error::BigipError;
@@ -30,26 +41,30 @@ fn iter_pcap_packets(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, BigipError> {
 }
 
 fn iter_libpcap(data: &[u8]) -> Vec<(u16, Vec<u8>)> {
-    let Ok((mut remaining, header)) = parse_pcap_header(data) else {
-        return Vec::new();
+    let mut out: Vec<(u16, Vec<u8>)> = Vec::new();
+    // The CLI surfaces an unrecognised magic at the call site as
+    // `error: pcap: unrecognised magic ...`; here a bad magic simply
+    // yields no packets.
+    let Ok((mut rest, header)) = parse_pcap_header(data) else {
+        return out;
     };
+    // The modified (Kuznetzov) format has a longer record header: not supported.
     if header.is_modified_format() {
-        return Vec::new();
+        return out;
     }
-    let linktype =
-        u16::try_from(header.network.0 & 0xFFFF).expect("PCAP link type is masked to 16 bits");
     let parse_frame = if header.is_bigendian() {
         parse_pcap_frame_be
     } else {
         parse_pcap_frame
     };
-    let mut packets = Vec::new();
-    // Analysis retains all complete records before a truncated tail.
-    while let Ok((next, packet)) = parse_frame(remaining) {
-        packets.push((linktype, packet.data.to_vec()));
-        remaining = next;
+    // The upper 16 bits of the link-type field carry FCS flags.
+    let linktype = u16::try_from(header.network.0 & 0xFFFF).unwrap_or(0);
+    // A truncated last record ends the walk.
+    while let Ok((tail, record)) = parse_frame(rest) {
+        out.push((linktype, record.data.to_vec()));
+        rest = tail;
     }
-    packets
+    out
 }
 
 fn iter_pcapng(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, BigipError> {
@@ -73,95 +88,112 @@ fn iter_pcapng(data: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, BigipError> {
     Ok(out)
 }
 
-/// Return `(proto, src_port, dst_port, tcp_flags)` or zeros if undecodable.
-fn l4_ports_and_flags(packet: &[u8], ip_off: usize, is_v6: bool) -> (u8, u16, u16, u8) {
-    let (proto, l4_off) = if is_v6 {
-        match ipv6_l4_locator(packet, ip_off) {
-            Some((p, off, _)) => (p, off),
-            None => return (0, 0, 0, 0),
-        }
-    } else {
-        if ip_off + 20 > packet.len() {
-            return (0, 0, 0, 0);
-        }
-        let ihl = ((packet[ip_off] & 0x0F) as usize) * 4;
-        if ihl < 20 {
-            return (0, 0, 0, 0);
-        }
-        (packet[ip_off + 9], ip_off + ihl)
-    };
-    if (proto == 6 || proto == 17) && l4_off + 4 <= packet.len() {
-        let src_port = (u16::from(packet[l4_off]) << 8) | u16::from(packet[l4_off + 1]);
-        let dst_port = (u16::from(packet[l4_off + 2]) << 8) | u16::from(packet[l4_off + 3]);
-        let mut flags = 0u8;
-        if proto == 6 && l4_off + 14 <= packet.len() {
-            flags = packet[l4_off + 13];
-        }
-        return (proto, src_port, dst_port, flags);
-    }
-    (proto, 0, 0, 0)
+/// The IP and L4 facts of one packet that the flow table uses.
+struct IpFacts {
+    /// Source address text.
+    src_ip: String,
+    /// Destination address text.
+    dst_ip: String,
+    /// Offset of the first byte after the IP length (the F5 trailer).
+    ip_end: usize,
+    /// Upper-layer protocol number and the L4 position, when found.
+    l4: Option<(u8, usize, usize)>,
 }
 
-fn ip_addrs(packet: &[u8], ip_off: usize, is_v6: bool) -> (String, String) {
+/// Decode the IP header at `ip_off`, or `None` when `etherparse` rejects it.
+fn ip_facts(packet: &[u8], ip_off: usize, is_v6: bool) -> Option<IpFacts> {
+    let bytes = packet.get(ip_off..)?;
     if is_v6 {
-        if ip_off + 40 > packet.len() {
-            return (String::new(), String::new());
-        }
-        let mut s = [0u8; 16];
-        let mut d = [0u8; 16];
-        s.copy_from_slice(&packet[ip_off + 8..ip_off + 24]);
-        d.copy_from_slice(&packet[ip_off + 24..ip_off + 40]);
-        return (Ipv6Addr::from(s).to_string(), Ipv6Addr::from(d).to_string());
+        let header = Ipv6HeaderSlice::from_slice(bytes).ok()?;
+        return Some(IpFacts {
+            src_ip: header.source_addr().to_string(),
+            dst_ip: header.destination_addr().to_string(),
+            ip_end: ip_off + header.slice().len() + usize::from(header.payload_length()),
+            l4: ipv6_l4_locator(packet, ip_off),
+        });
     }
-    if ip_off + 20 > packet.len() {
-        return (String::new(), String::new());
-    }
-    let src = Ipv4Addr::new(
-        packet[ip_off + 12],
-        packet[ip_off + 13],
-        packet[ip_off + 14],
-        packet[ip_off + 15],
-    );
-    let dst = Ipv4Addr::new(
-        packet[ip_off + 16],
-        packet[ip_off + 17],
-        packet[ip_off + 18],
-        packet[ip_off + 19],
-    );
-    (src.to_string(), dst.to_string())
+    let header = Ipv4HeaderSlice::from_slice(bytes).ok()?;
+    // A total length shorter than the header gives an empty L4 payload.
+    let l4_len = header.payload_len().map_or(0, usize::from);
+    Some(IpFacts {
+        src_ip: header.source_addr().to_string(),
+        dst_ip: header.destination_addr().to_string(),
+        ip_end: ip_off + usize::from(header.total_len()),
+        l4: Some((header.protocol().0, ip_off + header.slice().len(), l4_len)),
+    })
 }
 
-/// Return the L4 payload bytes (after the TCP/UDP header).
-fn l4_payload(packet: &[u8], ip_off: usize, is_v6: bool, proto: u8) -> Vec<u8> {
-    let (l4_off, l4_len) = if is_v6 {
-        match ipv6_l4_locator(packet, ip_off) {
-            Some((_, off, len)) => (off, len),
-            None => return Vec::new(),
-        }
-    } else {
-        if ip_off + 20 > packet.len() {
-            return Vec::new();
-        }
-        let ihl = ((packet[ip_off] & 0x0F) as usize) * 4;
-        let total = (usize::from(packet[ip_off + 2]) << 8) | usize::from(packet[ip_off + 3]);
-        (ip_off + ihl, total.wrapping_sub(ihl))
-    };
-    let (start, end) = if proto == 6 {
-        if l4_off + 13 > packet.len() {
-            return Vec::new();
-        }
-        let data_off = (((packet[l4_off + 12] >> 4) & 0xF) as usize) * 4;
-        (l4_off + data_off, l4_off + l4_len)
-    } else if proto == 17 {
-        (l4_off + 8, l4_off + l4_len)
-    } else {
-        return Vec::new();
-    };
-    let end = end.min(packet.len());
-    if start >= end {
-        return Vec::new();
+/// TCP / UDP facts of one packet: ports, TCP flags and the payload.
+#[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "one field per TCP flag")]
+struct L4Facts {
+    /// Source port (0 when not decoded).
+    src_port: u16,
+    /// Destination port (0 when not decoded).
+    dst_port: u16,
+    /// TCP SYN flag.
+    syn: bool,
+    /// TCP ACK flag.
+    ack: bool,
+    /// TCP FIN flag.
+    fin: bool,
+    /// TCP RST flag.
+    rst: bool,
+    /// L4 payload bytes (after the TCP/UDP header).
+    payload: Vec<u8>,
+}
+
+/// Ports from the first four bytes of a TCP / UDP header that `etherparse`
+/// cannot slice (for example, cut short by a small snaplen), so that the
+/// packet stays in its flow. Flags stay zero and the payload stays empty.
+fn cut_header_ports(bytes: &[u8]) -> L4Facts {
+    match bytes {
+        [s0, s1, d0, d1, ..] => L4Facts {
+            src_port: u16::from_be_bytes([*s0, *s1]),
+            dst_port: u16::from_be_bytes([*d0, *d1]),
+            ..L4Facts::default()
+        },
+        _ => L4Facts::default(),
     }
-    packet[start..end].to_vec()
+}
+
+/// Decode the TCP / UDP header at `l4_off`. A header that `etherparse`
+/// rejects gives the ports of [`cut_header_ports`], or zeros.
+fn l4_facts(packet: &[u8], proto: u8, l4_off: usize, l4_len: usize) -> L4Facts {
+    let Some(bytes) = packet.get(l4_off..) else {
+        return L4Facts::default();
+    };
+    // The payload ends at the IP length, or at the end of the capture.
+    let end = l4_off.saturating_add(l4_len).min(packet.len());
+    let payload = |header_len: usize| {
+        packet
+            .get(l4_off + header_len..end)
+            .map_or_default(<[u8]>::to_vec)
+    };
+    match IpNumber(proto) {
+        IpNumber::TCP => TcpHeaderSlice::from_slice(bytes).map_or_else(
+            |_| cut_header_ports(bytes),
+            |tcp| L4Facts {
+                src_port: tcp.source_port(),
+                dst_port: tcp.destination_port(),
+                syn: tcp.syn(),
+                ack: tcp.ack(),
+                fin: tcp.fin(),
+                rst: tcp.rst(),
+                payload: payload(tcp.slice().len()),
+            },
+        ),
+        IpNumber::UDP => UdpHeaderSlice::from_slice(bytes).map_or_else(
+            |_| cut_header_ports(bytes),
+            |udp| L4Facts {
+                src_port: udp.source_port(),
+                dst_port: udp.destination_port(),
+                payload: payload(udp.slice().len()),
+                ..L4Facts::default()
+            },
+        ),
+        _ => L4Facts::default(),
+    }
 }
 
 const HTTP_METHODS: &[&[u8]] = &[
@@ -175,35 +207,8 @@ const HTTP_METHODS: &[&[u8]] = &[
     b"CONNECT ",
 ];
 const HTTP_RESPONSE_PREFIX: &[u8] = b"HTTP/";
-
-/// Decode CRLF-separated HTTP headers into a lowercase-keyed map, first-seen
-/// position preserved, last value winning on a duplicate name.
-fn split_http_headers(raw: &[u8]) -> IndexMap<String, String> {
-    let mut out: IndexMap<String, String> = IndexMap::new();
-    for line in raw.split(|&b| b == b'\n') {
-        // The reference splits on CRLF; we split on \n and trim a trailing \r
-        // so a bare-\n payload behaves the same as the CRLF form for our
-        // purposes.
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() || !line.contains(&b':') {
-            continue;
-        }
-        let idx = line.iter().position(|&b| b == b':').unwrap();
-        let name = &line[..idx];
-        let value = &line[idx + 1..];
-        let key = decode_ascii_replace(name).trim().to_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        let val = decode_utf8_replace(value).trim().to_owned();
-        if let Some(slot) = out.get_mut(&key) {
-            *slot = val;
-        } else {
-            out.insert(key, val);
-        }
-    }
-    out
-}
+/// Most header lines decoded from one payload.
+const HTTP_MAX_HEADERS: usize = 128;
 
 /// Decoded HTTP request/response fields from a payload prefix.
 #[derive(Default)]
@@ -230,124 +235,180 @@ pub struct HttpPeek {
     pub headers: IndexMap<String, String>,
 }
 
+/// The lenient `httparse` settings for captured traffic.
+fn http_config() -> httparse::ParserConfig {
+    let mut config = httparse::ParserConfig::default();
+    config
+        .allow_multiple_spaces_in_request_line_delimiters(true)
+        .allow_multiple_spaces_in_response_status_delimiters(true)
+        .allow_spaces_after_header_name_in_responses(true)
+        .ignore_invalid_headers_in_requests(true)
+        .ignore_invalid_headers_in_responses(true);
+    config
+}
+
+/// Put `httparse` headers into a lowercase-keyed map, first-seen position
+/// preserved, last value winning on a duplicate name.
+fn header_map(headers: &[httparse::Header<'_>]) -> IndexMap<String, String> {
+    let mut out: IndexMap<String, String> = IndexMap::new();
+    for header in headers {
+        let key = header.name.to_ascii_lowercase();
+        let val = decode_utf8_replace(header.value).trim().to_owned();
+        if let Some(slot) = out.get_mut(&key) {
+            *slot = val;
+        } else {
+            out.insert(key, val);
+        }
+    }
+    out
+}
+
+/// Version text for an `httparse` minor version.
+fn http_version(minor: Option<u8>) -> String {
+    minor.map_or_else(String::new, |v| format!("HTTP/1.{v}"))
+}
+
+/// Decode an HTTP head with `httparse`. Return the fields that it decoded,
+/// and the `httparse` status. The headers are kept only when the head is
+/// complete.
+fn decode_http_head(buf: &[u8], is_response: bool) -> (HttpPeek, httparse::Result<usize>) {
+    let mut headers = [httparse::EMPTY_HEADER; HTTP_MAX_HEADERS];
+    let config = http_config();
+    if is_response {
+        let mut response = httparse::Response::new(&mut headers);
+        let status = config.parse_response(&mut response, buf);
+        let peek = HttpPeek {
+            is_response: true,
+            version: http_version(response.version),
+            status: response
+                .code
+                .map_or_else(String::new, |c| format!("{c:03}")),
+            phrase: response
+                .reason
+                .map_or_else(String::new, |r| decode_ascii_replace(r.as_bytes())),
+            headers: if matches!(status, Ok(httparse::Status::Complete(_))) {
+                header_map(response.headers)
+            } else {
+                IndexMap::new()
+            },
+            ..Default::default()
+        };
+        return (peek, status);
+    }
+    let mut request = httparse::Request::new(&mut headers);
+    let status = config.parse_request(&mut request, buf);
+    let uri = request
+        .path
+        .map_or_else(String::new, |p| decode_ascii_replace(p.as_bytes()));
+    let (path, query) = match uri.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (uri.clone(), String::new()),
+    };
+    let headers = if matches!(status, Ok(httparse::Status::Complete(_))) {
+        header_map(request.headers)
+    } else {
+        IndexMap::new()
+    };
+    let peek = HttpPeek {
+        is_response: false,
+        method: request
+            .method
+            .map_or_else(String::new, |m| decode_ascii_replace(m.as_bytes())),
+        uri,
+        path,
+        query,
+        version: http_version(request.version),
+        host: headers.get("host").cloned().unwrap_or_default(),
+        headers,
+        ..Default::default()
+    };
+    (peek, status)
+}
+
 /// Return decoded HTTP fields, or `None` if the payload isn't an HTTP request
 /// line / status line.
+///
+/// `httparse` decodes the head. When the segment ends inside the head, the
+/// complete lines are decoded again as a closed head, so that the headers in
+/// the segment are kept.
 fn peek_http(payload: &[u8]) -> Option<HttpPeek> {
-    if payload.is_empty() {
+    let is_response = payload.starts_with(HTTP_RESPONSE_PREFIX);
+    if !is_response && !HTTP_METHODS.iter().any(|m| payload.starts_with(m)) {
         return None;
     }
-    if payload.starts_with(HTTP_RESPONSE_PREFIX) {
-        let head = split_once(payload, b"\r\n\r\n").map_or(payload, |(h, _)| h);
-        let (first_line, rest) = split_once(head, b"\r\n").unwrap_or((head, b""));
-        let parts: Vec<&[u8]> = splitn_space(first_line, 3);
-        let ver = decode_ascii_replace(parts.first().copied().unwrap_or(b""));
-        let status = parts
-            .get(1)
-            .map_or_else(String::new, |p| decode_ascii_replace(p));
-        let phrase = parts
-            .get(2)
-            .map_or_else(String::new, |p| decode_ascii_replace(p));
-        return Some(HttpPeek {
-            is_response: true,
-            version: ver,
-            status,
-            phrase,
-            headers: split_http_headers(rest),
-            ..Default::default()
-        });
-    }
-    for method in HTTP_METHODS {
-        if payload.starts_with(method) {
-            let head = split_once(payload, b"\r\n\r\n").map_or(payload, |(h, _)| h);
-            let (first_line, rest) = split_once(head, b"\r\n").unwrap_or((head, b""));
-            let parts: Vec<&[u8]> = splitn_space(first_line, 3);
-            let m = decode_ascii_replace(parts.first().copied().unwrap_or(b""));
-            let u = parts
-                .get(1)
-                .map_or_else(String::new, |p| decode_ascii_replace(p));
-            let ver = parts
-                .get(2)
-                .map_or_else(String::new, |p| decode_ascii_replace(p));
-            let (path, query) = match u.split_once('?') {
-                Some((p, q)) => (p.to_owned(), q.to_owned()),
-                None => (u.clone(), String::new()),
-            };
-            let headers = split_http_headers(rest);
-            let host = headers.get("host").cloned().unwrap_or_default();
-            return Some(HttpPeek {
-                is_response: false,
-                method: m,
-                uri: u,
-                path,
-                query,
-                version: ver,
-                host,
-                headers,
-                ..Default::default()
-            });
+    let (peek, status) = decode_http_head(payload, is_response);
+    if matches!(status, Ok(httparse::Status::Partial))
+        && let Some(last_newline) = payload.iter().rposition(|&b| b == b'\n')
+    {
+        let mut closed = payload[..=last_newline].to_vec();
+        closed.extend_from_slice(b"\r\n");
+        let (again, status) = decode_http_head(&closed, is_response);
+        if matches!(status, Ok(httparse::Status::Complete(_))) {
+            return Some(again);
         }
+    }
+    Some(peek)
+}
+
+/// Text for a `ClientHello` version.
+fn tls_version_text(version: TlsVersion) -> String {
+    match version {
+        TlsVersion::Tls10 => "TLS1.0".to_owned(),
+        TlsVersion::Tls11 => "TLS1.1".to_owned(),
+        TlsVersion::Tls12 => "TLS1.2".to_owned(),
+        TlsVersion::Tls13 => "TLS1.3".to_owned(),
+        other => format!("0x{:04x}", other.0),
+    }
+}
+
+/// The extension bytes of a `ClientHello` body, complete or cut short.
+fn hello_extensions(hello: &[u8]) -> Option<&[u8]> {
+    let (rest, contents) = parse_tls_handshake_client_hello(hello).ok()?;
+    // When the extension block is cut short, use the bytes after its length.
+    contents.ext.or_else(|| rest.get(2..))
+}
+
+/// The first host name in the first usable `server_name` extension.
+fn first_sni(mut extensions: &[u8]) -> Option<String> {
+    // A cut-short extension ends the walk.
+    while let Ok((rest, extension)) = parse_tls_extension_unknown(extensions) {
+        if let TlsExtension::Unknown(kind, data) = extension
+            && kind.0 == 0
+            && let Ok((_, TlsExtension::SNI(names))) = parse_tls_extension_sni_content(data)
+            && let Some((name_type, name)) = names.first()
+            && *name_type == SNIType::HostName
+        {
+            return Some(decode_ascii_replace(name));
+        }
+        extensions = rest;
     }
     None
 }
 
 /// Return `(is_clienthello, version_text, sni)` from a TLS `ClientHello`.
+///
+/// `tls-parser` decodes the record header, the `ClientHello` body and its
+/// extensions. A `ClientHello` cut short by the segment still counts: its
+/// version comes from the fixed handshake prefix, and its SNI from the
+/// complete extensions in the segment.
 fn peek_tls_clienthello(payload: &[u8]) -> (bool, String, String) {
-    if payload.len() < 11 || payload[0] != 22 || payload[5] != 1 {
-        return (false, String::new(), String::new());
-    }
-    let ver_major = payload[9];
-    let ver_minor = payload[10];
-    let version_text = match (ver_major, ver_minor) {
-        (3, 1) => "TLS1.0".to_owned(),
-        (3, 2) => "TLS1.1".to_owned(),
-        (3, 3) => "TLS1.2".to_owned(),
-        (3, 4) => "TLS1.3".to_owned(),
-        _ => format!("0x{ver_major:02x}{ver_minor:02x}"),
+    let not_hello = || (false, String::new(), String::new());
+    let Ok((record, header)) = parse_tls_record_header(payload) else {
+        return not_hello();
     };
-    // Skip random (32 bytes) -> offset 11 + 32 = 43.
-    let mut cur = 43usize;
-    if cur >= payload.len() {
-        return (true, version_text, String::new());
+    // Handshake prefix: type (1), length (3), then the ClientHello version (2).
+    if header.record_type != TlsRecordType::Handshake
+        || record.len() < 6
+        || record[0] != TlsHandshakeType::ClientHello.0
+    {
+        return not_hello();
     }
-    let sid_len = payload[cur] as usize;
-    cur += 1 + sid_len;
-    if cur + 2 > payload.len() {
-        return (true, version_text, String::new());
-    }
-    let cipher_suites_len = (usize::from(payload[cur]) << 8) | usize::from(payload[cur + 1]);
-    cur += 2 + cipher_suites_len;
-    if cur >= payload.len() {
-        return (true, version_text, String::new());
-    }
-    let compression_len = payload[cur] as usize;
-    cur += 1 + compression_len;
-    if cur + 2 > payload.len() {
-        return (true, version_text, String::new());
-    }
-    let ext_total = (usize::from(payload[cur]) << 8) | usize::from(payload[cur + 1]);
-    cur += 2;
-    let ext_end = (cur + ext_total).min(payload.len());
-    while cur + 4 <= ext_end {
-        let ext_type = (usize::from(payload[cur]) << 8) | usize::from(payload[cur + 1]);
-        let ext_len = (usize::from(payload[cur + 2]) << 8) | usize::from(payload[cur + 3]);
-        cur += 4;
-        if cur + ext_len > ext_end {
-            break;
-        }
-        if ext_type == 0 {
-            // server_name: list_len(2) + name_type(1) + name_len(2) + name.
-            if ext_len >= 5 {
-                let name_type = payload[cur + 2];
-                let name_len = (usize::from(payload[cur + 3]) << 8) | usize::from(payload[cur + 4]);
-                if name_type == 0 && cur + 5 + name_len <= cur + ext_len {
-                    let sni = decode_ascii_replace(&payload[cur + 5..cur + 5 + name_len]);
-                    return (true, version_text, sni);
-                }
-            }
-        }
-        cur += ext_len;
-    }
-    (true, version_text, String::new())
+    let hello = &record[4..];
+    let version = TlsVersion(u16::from_be_bytes([hello[0], hello[1]]));
+    let sni = hello_extensions(hello)
+        .and_then(first_sni)
+        .unwrap_or_default();
+    (true, tls_version_text(version), sni)
 }
 
 /// `looks_ipv4_mapped`: a 16-byte address with the `::ffff:` prefix.
@@ -477,45 +538,35 @@ pub fn extract_flows(data: &[u8]) -> Result<IndexMap<FlowKey, Flow>, BigipError>
         let Some((ip_off, is_v6)) = find_ip_offset(&packet, linktype) else {
             continue;
         };
-        let (src_ip, dst_ip) = ip_addrs(&packet, ip_off, is_v6);
-        if src_ip.is_empty() {
+        let Some(ip) = ip_facts(&packet, ip_off, is_v6) else {
             continue;
-        }
-        let (proto, sp, dp, tcp_flags) = l4_ports_and_flags(&packet, ip_off, is_v6);
-        if proto == 0 {
+        };
+        let Some((proto, l4_off, l4_len)) = ip.l4.filter(|l4| l4.0 != 0) else {
             continue;
-        }
-        let key: FlowKey = (src_ip.clone(), sp, dst_ip.clone(), dp, proto);
+        };
+        let l4 = l4_facts(&packet, proto, l4_off, l4_len);
+        let (sp, dp) = (l4.src_port, l4.dst_port);
+        let key: FlowKey = (ip.src_ip.clone(), sp, ip.dst_ip.clone(), dp, proto);
         let flow = flows
             .entry(key)
-            .or_insert_with(|| Flow::new(src_ip, sp, dst_ip, dp, proto));
+            .or_insert_with(|| Flow::new(ip.src_ip, sp, ip.dst_ip, dp, proto));
         flow.packets += 1;
         flow.bytes_total += packet.len() as u64;
 
         // Compute trailer offset once; reused for peer-tuple and reset-cause.
-        let trailer_off = if is_v6 {
-            let payload_len =
-                (usize::from(packet[ip_off + 4]) << 8) | usize::from(packet[ip_off + 5]);
-            ip_off + 40 + payload_len
-        } else {
-            let total_len =
-                (usize::from(packet[ip_off + 2]) << 8) | usize::from(packet[ip_off + 3]);
-            ip_off + total_len
-        };
-        let trailer: &[u8] = if trailer_off > 0 && trailer_off < packet.len() {
-            &packet[trailer_off..]
+        let trailer: &[u8] = if ip.ip_end > 0 && ip.ip_end < packet.len() {
+            &packet[ip.ip_end..]
         } else {
             &[]
         };
         absorb_peer_tuple(flow, trailer);
 
         if proto == 6 {
-            absorb_tcp_flags(flow, tcp_flags, trailer);
+            absorb_tcp_flags(flow, &l4, trailer);
         }
 
-        let payload = l4_payload(&packet, ip_off, is_v6, proto);
-        if !payload.is_empty() {
-            absorb_payload(flow, &payload);
+        if !l4.payload.is_empty() {
+            absorb_payload(flow, &l4.payload);
         }
     }
     Ok(flows)
@@ -535,18 +586,18 @@ fn absorb_peer_tuple(flow: &mut Flow, trailer: &[u8]) {
 }
 
 /// Fold a TCP segment's flags (and any reset cause in the trailer) into `flow`.
-fn absorb_tcp_flags(flow: &mut Flow, tcp_flags: u8, trailer: &[u8]) {
-    if tcp_flags & 0x02 != 0 {
-        if tcp_flags & 0x10 != 0 {
+fn absorb_tcp_flags(flow: &mut Flow, tcp: &L4Facts, trailer: &[u8]) {
+    if tcp.syn {
+        if tcp.ack {
             flow.tcp_synack = true;
         } else {
             flow.tcp_syn = true;
         }
     }
-    if tcp_flags & 0x01 != 0 {
+    if tcp.fin {
         flow.tcp_fin = true;
     }
-    if tcp_flags & 0x04 != 0 {
+    if tcp.rst {
         if !flow.tcp_rst {
             flow.tcp_rst_after_bytes = flow.bytes_total;
         }
@@ -660,31 +711,6 @@ fn imap_to_vec(m: &IndexMap<String, String>) -> Vec<(String, String)> {
 
 // Byte-string helpers.
 
-fn split_once<'a>(hay: &'a [u8], sep: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-    hay.windows(sep.len())
-        .position(|w| w == sep)
-        .map(|i| (&hay[..i], &hay[i + sep.len()..]))
-}
-
-/// Split on ASCII space into at most `n` parts.
-fn splitn_space(hay: &[u8], n: usize) -> Vec<&[u8]> {
-    let mut parts: Vec<&[u8]> = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < hay.len() {
-        if parts.len() + 1 >= n {
-            break;
-        }
-        if hay[i] == b' ' {
-            parts.push(&hay[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    parts.push(&hay[start..]);
-    parts
-}
-
 /// Decode as ASCII, non-ASCII bytes become U+FFFD.
 fn decode_ascii_replace(bytes: &[u8]) -> String {
     bytes
@@ -717,4 +743,189 @@ fn ascii_runs(data: &[u8], min_len: usize) -> Vec<&[u8]> {
         runs.push(&data[s..]);
     }
     runs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A TLS record that carries a `ClientHello` with `extensions`.
+    fn client_hello(extensions: &[u8]) -> Vec<u8> {
+        let mut hello = vec![3u8, 3];
+        hello.extend_from_slice(&[0u8; 32]); // random
+        hello.push(0); // session id
+        hello.extend_from_slice(&[0, 2, 0x13, 0x01]); // one cipher suite
+        hello.extend_from_slice(&[1, 0]); // null compression
+        hello.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
+        hello.extend_from_slice(extensions);
+        let mut handshake = vec![1u8];
+        handshake.extend_from_slice(&u32::try_from(hello.len()).unwrap().to_be_bytes()[1..]);
+        handshake.extend_from_slice(&hello);
+        let mut record = vec![22u8, 3, 1];
+        record.extend_from_slice(&u16::try_from(handshake.len()).unwrap().to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    /// One `server_name` extension with a host name.
+    fn sni_extension(name: &[u8]) -> Vec<u8> {
+        let n = u16::try_from(name.len()).unwrap();
+        let mut ext = vec![0u8, 0];
+        ext.extend_from_slice(&(n + 5).to_be_bytes());
+        ext.extend_from_slice(&(n + 3).to_be_bytes());
+        ext.push(0);
+        ext.extend_from_slice(&n.to_be_bytes());
+        ext.extend_from_slice(name);
+        ext
+    }
+
+    /// Ethernet / IPv4 / TCP frame with `payload`.
+    fn ipv4_tcp(payload: &[u8]) -> Vec<u8> {
+        let mut tcp = vec![
+            0x30, 0x39, 0x00, 0x50, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0x72, 0x10,
+        ];
+        tcp.extend_from_slice(&[0, 0, 0, 0]);
+        tcp.extend_from_slice(payload);
+        let total = u16::try_from(20 + tcp.len()).unwrap();
+        let mut frame = vec![2u8, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+        frame.extend_from_slice(&[0x45, 0]);
+        frame.extend_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+        frame.extend_from_slice(&tcp);
+        frame
+    }
+
+    /// A little-endian libpcap file with Ethernet `records`.
+    fn libpcap(records: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for r in records {
+            let len = u32::try_from(r.len()).unwrap();
+            for v in [0u32, 0, len, len] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(r);
+        }
+        out
+    }
+
+    #[test]
+    fn tls_clienthello_gives_version_and_sni() {
+        let mut exts = vec![0u8, 0x0a, 0, 4, 0, 2, 0, 0x17];
+        exts.extend_from_slice(&sni_extension(b"www.example.com"));
+        let got = peek_tls_clienthello(&client_hello(&exts));
+        assert_eq!(
+            got,
+            (true, "TLS1.2".to_owned(), "www.example.com".to_owned())
+        );
+    }
+
+    /// A `ClientHello` cut short by the segment keeps the SNI of the
+    /// complete extensions before the cut.
+    #[test]
+    fn tls_clienthello_cut_after_sni_keeps_sni() {
+        let mut exts = sni_extension(b"a.test");
+        exts.extend_from_slice(&[0, 21, 0, 100]);
+        exts.extend_from_slice(&[0u8; 100]);
+        let record = client_hello(&exts);
+        let got = peek_tls_clienthello(&record[..record.len() - 50]);
+        assert_eq!(got, (true, "TLS1.2".to_owned(), "a.test".to_owned()));
+    }
+
+    #[test]
+    fn tls_clienthello_cut_before_extensions_has_no_sni() {
+        let record = client_hello(&sni_extension(b"a.test"));
+        let got = peek_tls_clienthello(&record[..45]);
+        assert_eq!(got, (true, "TLS1.2".to_owned(), String::new()));
+        let mut data = record.clone();
+        data[0] = 23; // application data
+        assert!(!peek_tls_clienthello(&data).0);
+    }
+
+    #[test]
+    fn http_request_fields() {
+        let payload = b"GET /a/b?x=1 HTTP/1.1\r\nHost: h.example\r\nX-Dup: one\r\n\
+                        User-Agent: t\r\nx-dup: two\r\n\r\nbody: no";
+        let got = peek_http(payload).unwrap();
+        assert!(!got.is_response);
+        assert_eq!(got.method, "GET");
+        assert_eq!(got.uri, "/a/b?x=1");
+        assert_eq!((got.path.as_str(), got.query.as_str()), ("/a/b", "x=1"));
+        assert_eq!(got.version, "HTTP/1.1");
+        assert_eq!(got.host, "h.example");
+        let headers: Vec<(&str, &str)> = got
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            headers,
+            [("host", "h.example"), ("x-dup", "two"), ("user-agent", "t")]
+        );
+    }
+
+    /// A head cut short by the segment keeps its complete lines. The cut
+    /// line is dropped (the hand decoder kept a cut line with a colon).
+    #[test]
+    fn http_head_cut_short_keeps_complete_lines() {
+        let got = peek_http(b"GET / HTTP/1.1\r\nHost: h\r\nCookie: ab").unwrap();
+        assert_eq!(got.host, "h");
+        assert_eq!(got.headers.len(), 1);
+    }
+
+    #[test]
+    fn http_response_fields() {
+        let got = peek_http(b"HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\n\r\n").unwrap();
+        assert!(got.is_response);
+        assert_eq!(got.version, "HTTP/1.0");
+        assert_eq!(
+            (got.status.as_str(), got.phrase.as_str()),
+            ("404", "Not Found")
+        );
+        assert_eq!(got.headers["content-type"], "text/plain");
+        assert!(peek_http(b"TRACE / HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    /// A TCP / UDP header cut short by the capture keeps its ports when four
+    /// bytes are present; the flags stay zero. Fewer bytes give zeros.
+    #[test]
+    fn l4_header_cut_short_keeps_ports() {
+        let frame = ipv4_tcp(b"");
+        let got = l4_facts(&frame[..14 + 20 + 10], 6, 34, 20);
+        assert_eq!((got.src_port, got.dst_port, got.syn), (12345, 80, false));
+        assert_eq!(got.payload, Vec::<u8>::new());
+        let got = l4_facts(&frame[..14 + 20 + 6], 17, 34, 8);
+        assert_eq!((got.src_port, got.dst_port), (12345, 80));
+        let got = l4_facts(&frame[..14 + 20 + 3], 6, 34, 20);
+        assert_eq!((got.src_port, got.dst_port), (0, 0));
+        let got = l4_facts(&frame, 6, 34, 20);
+        assert_eq!((got.src_port, got.dst_port, got.ack), (12345, 80, true));
+    }
+
+    /// An IPv4 ethertype over a header whose version is not 4 is skipped
+    /// (the hand decoder took it as IPv4).
+    #[test]
+    fn ipv4_bad_version_is_skipped() {
+        let mut frame = ipv4_tcp(b"");
+        assert!(ip_facts(&frame, 14, false).is_some());
+        frame[14] = 0x55;
+        assert!(ip_facts(&frame, 14, false).is_none());
+    }
+
+    #[test]
+    fn extract_flows_reads_libpcap() {
+        let first = ipv4_tcp(b"GET / HTTP/1.1\r\nHost: h.example\r\n\r\n");
+        let mut data = libpcap(&[&first, &first]);
+        data.truncate(data.len() - 5); // the last record is cut short
+        let flows = extract_flows(&data).unwrap();
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        assert_eq!((flow.src_port, flow.dst_port, flow.packets), (12345, 80, 1));
+        assert_eq!(flow.http_host, "h.example");
+
+        data[0] = 0; // bad magic: no packets
+        assert!(extract_flows(&data).unwrap().is_empty());
+    }
 }

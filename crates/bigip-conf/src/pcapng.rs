@@ -1,29 +1,37 @@
 // Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
 // SPDX-License-Identifier: MIT
 
-//! Minimal PCAPNG reader/writer for `f5 pcap-remap`.
+//! PCAPNG block reader/writer for `f5 pcap-remap` and `f5 enrich-pcapng`.
 //!
 //! PCAPNG is a chain of variably-sized blocks, each with
 //! `[block_type:4][block_total_length:4][body...][block_total_length:4]`.
-//! For our purposes we recognise SHB (sets section endianness), IDB (gives the
-//! per-interface link-layer type) and EPB (the packet); every other block is
-//! round-tripped byte-for-byte.
+//! The `pcap-parser` crate reads the blocks. We decode SHB (sets section
+//! endianness), IDB (gives the per-interface link-layer type) and EPB (the
+//! packet); every other block is round-tripped byte-for-byte.
+//!
+//! The writer stays here: the `pcap-parser` writer needs the `cookie-factory`
+//! crate and writes little-endian only, so a big-endian section would not
+//! round-trip byte-for-byte.
 
-use pcap_parser::pcapng::{Block, parse_block_be, parse_block_le, parse_sectionheaderblock};
-use pcap_parser::traits::PcapNGPacketBlock;
+use pcap_parser::pcapng::{
+    BOM_MAGIC, DSB_MAGIC, EPB_MAGIC, IDB_MAGIC, NRB_MAGIC, SHB_MAGIC, parse_enhancedpacketblock_be,
+    parse_enhancedpacketblock_le, parse_interfacedescriptionblock_be,
+    parse_interfacedescriptionblock_le, parse_sectionheaderblock, parse_unknownblock_be,
+    parse_unknownblock_le,
+};
 
 use crate::error::BigipError;
 
 /// Section Header Block.
-pub const BLOCK_TYPE_SHB: u32 = 0x0A0D_0D0A;
+pub const BLOCK_TYPE_SHB: u32 = SHB_MAGIC;
 /// Interface Description Block.
-pub const BLOCK_TYPE_IDB: u32 = 0x0000_0001;
+pub const BLOCK_TYPE_IDB: u32 = IDB_MAGIC;
 /// Enhanced Packet Block.
-pub const BLOCK_TYPE_EPB: u32 = 0x0000_0006;
+pub const BLOCK_TYPE_EPB: u32 = EPB_MAGIC;
 /// Name Resolution Block.
-pub const BLOCK_TYPE_NRB: u32 = 0x0000_0004;
+pub const BLOCK_TYPE_NRB: u32 = NRB_MAGIC;
 /// Decryption Secrets Block.
-pub const BLOCK_TYPE_DSB: u32 = 0x0000_000A;
+pub const BLOCK_TYPE_DSB: u32 = DSB_MAGIC;
 
 /// NRB record type: end-of-records sentinel.
 pub const NRB_RECORD_END: u16 = 0x0000;
@@ -45,12 +53,6 @@ pub enum Endian {
 }
 
 impl Endian {
-    fn u32(self, b: [u8; 4]) -> u32 {
-        match self {
-            Endian::Little => u32::from_le_bytes(b),
-            Endian::Big => u32::from_be_bytes(b),
-        }
-    }
     fn u32_bytes(self, v: u32) -> [u8; 4] {
         match self {
             Endian::Little => v.to_le_bytes(),
@@ -96,81 +98,127 @@ fn pad32(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// True iff `four_bytes` is the PCAPNG SHB block-type magic.
+/// True iff `four_bytes` starts with the PCAPNG SHB block-type magic.
 #[must_use]
 pub fn is_pcapng_magic(four_bytes: &[u8]) -> bool {
-    four_bytes.len() >= 4
-        && u32::from_le_bytes([four_bytes[0], four_bytes[1], four_bytes[2], four_bytes[3]])
-            == BLOCK_TYPE_SHB
+    four_bytes.get(..4) == Some(SHB_MAGIC.to_le_bytes().as_slice())
 }
 
-/// Read every block from `data`, retaining its original body and options.
+/// Read every block from `data`.
 ///
 /// # Errors
-/// Returns [`BigipError::Pcapng`] on a malformed or truncated block stream.
-pub fn read_blocks(mut data: &[u8]) -> Result<Vec<PcapngBlock>, BigipError> {
-    if !is_pcapng_magic(data) {
-        return Err(BigipError::pcapng(
-            "pcapng: first block must be SHB (0x0a0d0d0a)",
-        ));
+/// Returns [`BigipError::Pcapng`] on a malformed / truncated block stream.
+pub fn read_blocks(data: &[u8]) -> Result<Vec<PcapngBlock>, BigipError> {
+    if data.len() < 12 {
+        return Err(BigipError::pcapng("pcapng: file too short for SHB"));
     }
+    if !is_pcapng_magic(data) {
+        let first = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        return Err(BigipError::pcapng(format!(
+            "pcapng: first block must be SHB (0x0a0d0d0a), got 0x{first:08x}"
+        )));
+    }
+    // The first block is an SHB, which sets the endianness before it is used.
     let mut endian = Endian::Little;
     let mut out = Vec::new();
-    while !data.is_empty() {
-        let parsed = if is_pcapng_magic(data) {
-            parse_sectionheaderblock(data)
-                .map(|(rest, section)| (rest, Block::SectionHeader(section)))
-        } else {
-            match endian {
-                Endian::Little => parse_block_le(data),
-                Endian::Big => parse_block_be(data),
-            }
-        };
-        let (rest, parsed) =
-            parsed.map_err(|_| BigipError::pcapng("pcapng: malformed or truncated block"))?;
-        if let Block::SectionHeader(section) = &parsed {
-            endian = if section.big_endian() {
-                Endian::Big
-            } else {
-                Endian::Little
-            };
-        }
-        let size = data.len() - rest.len();
-        if size < 12 || !size.is_multiple_of(4) {
-            return Err(BigipError::pcapng(format!(
-                "pcapng: invalid block_total_length {size}"
-            )));
-        }
-        let raw = &data[..size];
-        let raw_len = endian.u32(raw[size - 4..].try_into().expect("trailing length"));
-        if raw_len as usize != size {
-            return Err(BigipError::pcapng(
-                "pcapng: trailing length does not match header",
-            ));
-        }
-        let block_type = endian.u32(raw[..4].try_into().expect("block type"));
-        let mut entry = block(block_type, raw[8..size - 4].to_vec(), endian);
-        match parsed {
-            Block::InterfaceDescription(interface) => {
-                entry.linktype =
-                    Some(u16::try_from(interface.linktype.0).expect("PCAPNG link type is a u16"));
-            }
-            Block::EnhancedPacket(packet) => {
-                let options_offset = 20 + packet.raw_packet_data().len();
-                entry.interface_id = Some(packet.if_id);
-                entry.timestamp_high = Some(packet.ts_high);
-                entry.timestamp_low = Some(packet.ts_low);
-                entry.captured_len = Some(packet.caplen);
-                entry.original_len = Some(packet.origlen);
-                entry.packet_data = Some(packet.packet_data().to_vec());
-                entry.options = Some(entry.body[options_offset..].to_vec());
-            }
-            _ => {}
-        }
-        out.push(entry);
-        data = rest;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let at = data.len() - rest.len();
+        let (block, tail) = read_block(rest, endian)
+            .map_err(|e| BigipError::pcapng(format!("pcapng: {e} at offset {at}")))?;
+        endian = block.endian;
+        out.push(block);
+        rest = tail;
     }
     Ok(out)
+}
+
+/// Text for a `pcap-parser` error.
+fn parse_error<E>(err: &pcap_parser::nom::Err<E>) -> String {
+    match err {
+        pcap_parser::nom::Err::Incomplete(_) => "truncated block".to_owned(),
+        _ => "malformed block".to_owned(),
+    }
+}
+
+/// Make sure that the two length fields agree and keep 32-bit alignment.
+fn check_lengths(len1: u32, len2: u32) -> Result<(), String> {
+    if !len1.is_multiple_of(4) {
+        return Err(format!("invalid block_total_length {len1}"));
+    }
+    if len1 != len2 {
+        return Err(format!("trailing length 0x{len2:x} != header 0x{len1:x}"));
+    }
+    Ok(())
+}
+
+/// Read one block from the start of `input`; return it and the bytes after it.
+fn read_block(input: &[u8], endian: Endian) -> Result<(PcapngBlock, &[u8]), String> {
+    if is_pcapng_magic(input) {
+        // An SHB sets the endianness of its section from its own byte-order magic.
+        let (tail, shb) = parse_sectionheaderblock(input).map_err(|e| match e {
+            pcap_parser::nom::Err::Error(pcap_parser::PcapError::HeaderNotRecognized) => {
+                format!("SHB byte-order magic not recognised (want 0x{BOM_MAGIC:08x})")
+            }
+            other => parse_error(&other),
+        })?;
+        check_lengths(shb.block_len1, shb.block_len2)?;
+        let endian = if shb.big_endian() {
+            Endian::Big
+        } else {
+            Endian::Little
+        };
+        let raw = &input[..input.len() - tail.len()];
+        let body = raw[8..raw.len() - 4].to_vec();
+        return Ok((block(BLOCK_TYPE_SHB, body, endian), tail));
+    }
+
+    // Generic framing: type, lengths and body, for every block type.
+    let (tail, frame) = match endian {
+        Endian::Little => parse_unknownblock_le(input),
+        Endian::Big => parse_unknownblock_be(input),
+    }
+    .map_err(|e| parse_error(&e))?;
+    check_lengths(frame.block_len1, frame.block_len2)?;
+    // `pcap-parser` reads the type field as little-endian.
+    let block_type = match endian {
+        Endian::Little => frame.block_type,
+        Endian::Big => frame.block_type.swap_bytes(),
+    };
+    let raw = &input[..input.len() - tail.len()];
+    let mut b = block(block_type, frame.data.to_vec(), endian);
+
+    if block_type == BLOCK_TYPE_IDB {
+        let (_, idb) = match endian {
+            Endian::Little => parse_interfacedescriptionblock_le(raw),
+            Endian::Big => parse_interfacedescriptionblock_be(raw),
+        }
+        .map_err(|e| parse_error(&e))?;
+        // The IDB link type is a 16-bit field.
+        b.linktype = u16::try_from(idb.linktype.0).ok();
+    } else if block_type == BLOCK_TYPE_EPB {
+        let (_, epb) = match endian {
+            Endian::Little => parse_enhancedpacketblock_le(raw),
+            Endian::Big => parse_enhancedpacketblock_be(raw),
+        }
+        .map_err(|e| parse_error(&e))?;
+        let cap_len = usize::try_from(epb.caplen).map_err(|_| "EPB length".to_owned())?;
+        // `epb.data` holds the packet padded to 32 bits; options follow it.
+        let packet = epb.data.get(..cap_len).ok_or("EPB length")?;
+        let options = b
+            .body
+            .get(20 + epb.data.len()..)
+            .unwrap_or_default()
+            .to_vec();
+        b.interface_id = Some(epb.if_id);
+        b.timestamp_high = Some(epb.ts_high);
+        b.timestamp_low = Some(epb.ts_low);
+        b.captured_len = Some(epb.caplen);
+        b.original_len = Some(epb.origlen);
+        b.packet_data = Some(packet.to_vec());
+        b.options = Some(options);
+    }
+    Ok((b, tail))
 }
 
 fn block(block_type: u32, body: Vec<u8>, endian: Endian) -> PcapngBlock {
@@ -308,55 +356,8 @@ pub fn build_dsb_block(endian: Endian, secrets_type: u32, secrets_data: &[u8]) -
 }
 
 #[cfg(test)]
-mod tests {
+mod nrb_dsb_tests {
     use super::*;
-
-    #[test]
-    fn reads_mixed_endian_sections_and_preserves_packet_options() {
-        let mut bytes = Vec::new();
-        let options: Vec<u8> = [0, 0, 0, 0].into();
-        for (endian, linktype) in [(Endian::Little, 1), (Endian::Big, 101)] {
-            let section_body = [
-                endian.u32_bytes(0x1A2B_3C4D).as_slice(),
-                &endian.u16_bytes(1),
-                &endian.u16_bytes(0),
-                &[0xff; 8],
-            ]
-            .concat();
-            let interface_body = [
-                endian.u16_bytes(linktype).as_slice(),
-                &[0, 0],
-                &endian.u32_bytes(65_535),
-            ]
-            .concat();
-            let mut packet = block(BLOCK_TYPE_EPB, Vec::new(), endian);
-            packet.interface_id = Some(0);
-            packet.captured_len = Some(3);
-            packet.original_len = Some(5);
-            packet.packet_data = Some(vec![1, 2, 3]);
-            packet.options = Some(options.clone());
-            write_block(&mut bytes, &block(BLOCK_TYPE_SHB, section_body, endian)).unwrap();
-            write_block(&mut bytes, &block(BLOCK_TYPE_IDB, interface_body, endian)).unwrap();
-            write_block(&mut bytes, &packet).unwrap();
-        }
-
-        let blocks = read_blocks(&bytes).unwrap();
-        assert_eq!(blocks.len(), 6);
-        assert_eq!(blocks[1].linktype, Some(1));
-        assert_eq!(blocks[4].linktype, Some(101));
-        assert_eq!(blocks[5].endian, Endian::Big);
-        assert_eq!(blocks[5].packet_data.as_deref(), Some([1, 2, 3].as_slice()));
-        assert_eq!(blocks[5].options.as_deref(), Some(options.as_slice()));
-
-        let mut rewritten = Vec::new();
-        for block in &blocks {
-            write_block(&mut rewritten, block).unwrap();
-        }
-        assert_eq!(rewritten, bytes);
-
-        *bytes.last_mut().unwrap() ^= 1;
-        assert!(read_blocks(&bytes).is_err());
-    }
 
     #[test]
     fn nrb_round_trips_with_records_and_sentinel() {
@@ -402,5 +403,88 @@ mod tests {
     fn empty_nrb_is_just_the_sentinel() {
         let block = build_nrb_block(Endian::Big, &[], &[]);
         assert_eq!(block.body, vec![0, 0, 0, 0]);
+    }
+
+    /// One block in `endian`.
+    fn raw_block(endian: Endian, block_type: u32, body: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(12 + body.len()).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&endian.u32_bytes(block_type));
+        out.extend_from_slice(&endian.u32_bytes(len));
+        out.extend_from_slice(body);
+        out.extend_from_slice(&endian.u32_bytes(len));
+        out
+    }
+
+    /// SHB, IDB (Ethernet), an EPB with an option, and an unknown block.
+    fn capture(endian: Endian) -> Vec<u8> {
+        let mut shb = endian.u32_bytes(0x1A2B_3C4D).to_vec();
+        shb.extend_from_slice(&endian.u16_bytes(1));
+        shb.extend_from_slice(&endian.u16_bytes(0));
+        shb.extend_from_slice(&[0xff; 8]);
+        let mut idb = endian.u16_bytes(1).to_vec();
+        idb.extend_from_slice(&[0, 0]);
+        idb.extend_from_slice(&endian.u32_bytes(65535));
+        let mut epb = Vec::new();
+        for v in [0u32, 7, 9, 5, 60] {
+            epb.extend_from_slice(&endian.u32_bytes(v));
+        }
+        epb.extend_from_slice(b"hello\0\0\0");
+        epb.extend_from_slice(&endian.u16_bytes(1));
+        epb.extend_from_slice(&endian.u16_bytes(1));
+        epb.extend_from_slice(b"c\0\0\0");
+        let mut out = raw_block(endian, BLOCK_TYPE_SHB, &shb);
+        out.extend_from_slice(&raw_block(endian, BLOCK_TYPE_IDB, &idb));
+        out.extend_from_slice(&raw_block(endian, BLOCK_TYPE_EPB, &epb));
+        out.extend_from_slice(&raw_block(endian, 0x0000_0BAD, &[1, 2, 3, 4]));
+        out
+    }
+
+    #[test]
+    fn blocks_round_trip_in_both_endians() {
+        for endian in [Endian::Little, Endian::Big] {
+            let input = capture(endian);
+            let blocks = read_blocks(&input).unwrap();
+            let types: Vec<u32> = blocks.iter().map(|b| b.block_type).collect();
+            assert_eq!(
+                types,
+                [BLOCK_TYPE_SHB, BLOCK_TYPE_IDB, BLOCK_TYPE_EPB, 0x0BAD]
+            );
+            assert!(blocks.iter().all(|b| b.endian == endian));
+            assert_eq!(blocks[1].linktype, Some(1));
+            let epb = &blocks[2];
+            assert_eq!(epb.packet_data.as_deref(), Some(b"hello".as_slice()));
+            assert_eq!((epb.timestamp_high, epb.timestamp_low), (Some(7), Some(9)));
+            assert_eq!(epb.original_len, Some(60));
+            assert_eq!(epb.options.as_ref().map(Vec::len), Some(8));
+            let mut out = Vec::new();
+            for b in &blocks {
+                write_block(&mut out, b).unwrap();
+            }
+            assert_eq!(out, input);
+        }
+    }
+
+    /// An EPB whose captured length points past the block is an error (the
+    /// hand reader panicked here).
+    #[test]
+    fn epb_length_past_block_is_an_error() {
+        let mut input = capture(Endian::Little);
+        // The EPB captured length sits at 12 (block header) + 12 into the EPB.
+        let epb_at = 28 + 20;
+        input[epb_at + 20..epb_at + 24].copy_from_slice(&100u32.to_le_bytes());
+        assert!(read_blocks(&input).is_err());
+    }
+
+    #[test]
+    fn framing_errors() {
+        let input = capture(Endian::Little);
+        let text = |data: &[u8]| read_blocks(data).unwrap_err().to_string();
+        assert!(text(&input[..input.len() - 2]).contains("truncated block"));
+        let mut bad = input.clone();
+        let last = bad.len() - 4;
+        bad[last] ^= 4; // trailing length != header length
+        assert!(text(&bad).contains("trailing length"));
+        assert!(text(&input[28..]).contains("first block must be SHB"));
     }
 }

@@ -31,10 +31,13 @@ cyclonedx-bom = { version = "0.9", optional = true }
 regex = "1"
 ipnet = "2"
 sha2 = "0.11"
-pcap-parser = "0.17"
-etherparse = "0.21"
 indexmap = "2"
 thiserror = "2"
+# Packet decoding: capture files, L2-L4 headers, HTTP heads, TLS ClientHello.
+pcap-parser = { version = "0.17", default-features = false }
+etherparse = { version = "0.21", default-features = false }
+httparse = { version = "1.10", default-features = false }
+tls-parser = { version = "0.12", default-features = false }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # CycloneDX generates BOM serial numbers via UUID v4.

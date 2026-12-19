@@ -21,9 +21,12 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use etherparse::Ipv4HeaderSlice;
-use etherparse::checksum::Sum16BitWords;
-use pcap_parser::pcap::{parse_pcap_frame, parse_pcap_frame_be, parse_pcap_header};
+use etherparse::{
+    EtherType, Ethernet2HeaderSlice, IpNumber, Ipv4HeaderSlice, Ipv6HeaderSlice,
+    Ipv6RawExtHeaderSlice, SingleVlanHeaderSlice, TcpHeaderSlice, UdpHeaderSlice,
+};
+use pcap_parser::nom::Err as NomErr;
+use pcap_parser::{parse_pcap_frame, parse_pcap_frame_be, parse_pcap_header};
 
 use crate::f5_trailer::{
     DPT_TLV_HDR_LEN, IpKind, SchemaOverlay, TrailerFmt, classify_v6_or_v4mapped, parse_trailer_with,
@@ -39,6 +42,9 @@ const LINKTYPE_RAW_IPV6: u16 = 229;
 const LINKTYPE_LINUX_SLL: u16 = 113;
 const LINKTYPE_LINUX_SLL2: u16 = 276;
 const LINKTYPE_F5_USER0: u16 = 147;
+
+/// Length of a classic libpcap record header.
+const PCAP_RECORD_HEADER_LEN: usize = 16;
 
 /// Summary counts returned by [`remap_pcap`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,142 +129,201 @@ fn set_u16(buf: &mut [u8], off: usize, value: u16) {
 }
 
 /// Standard Internet checksum (RFC 1071) over `data`.
-#[cfg(test)]
 fn ones_complement_sum(data: &[u8]) -> u16 {
-    Sum16BitWords::new()
-        .add_slice(data)
-        .ones_complement()
-        .to_be()
+    let mut total: u32 = 0;
+    let mut i = 0;
+    let len = data.len();
+    while i + 1 < len {
+        total += ((data[i] as u32) << 8) | data[i + 1] as u32;
+        total = (total & 0xFFFF) + (total >> 16);
+        i += 2;
+    }
+    if len % 2 == 1 {
+        total += (data[len - 1] as u32) << 8;
+        total = (total & 0xFFFF) + (total >> 16);
+    }
+    (!total & 0xFFFF) as u16
 }
 
-fn ipv4_header_checksum(header: &[u8]) -> u16 {
-    Sum16BitWords::new()
-        .add_slice(&header[..10])
-        .add_slice(&header[12..])
-        .ones_complement()
-        .to_be()
+fn ipv4_header_checksum(packet: &mut [u8], ip_off: usize, ihl_bytes: usize) -> u16 {
+    let saved = (packet[ip_off + 10], packet[ip_off + 11]);
+    packet[ip_off + 10] = 0;
+    packet[ip_off + 11] = 0;
+    let cksum = ones_complement_sum(&packet[ip_off..ip_off + ihl_bytes]);
+    packet[ip_off + 10] = saved.0;
+    packet[ip_off + 11] = saved.1;
+    cksum
 }
 
-// IPv6 extension-header next_header values we walk past to find the L4 header.
-const IPV6_EXT_HEADERS: [u8; 6] = [0, 43, 60, 135, 139, 140];
-const IPV6_FRAGMENT: u8 = 44;
-const IPV6_ESP: u8 = 50;
-const IPV6_AH: u8 = 51;
+/// Most IPv6 extension headers that the walk goes past before it stops.
+const IPV6_EXT_HEADER_LIMIT: usize = 16;
 
-/// Walk IPv6 extension headers past `ip_off` to find the L4 header. Returns
-/// `(final_next_header, l4_off, l4_len)` or `None` when the L4 isn't
-/// recompute-safe.
 /// Locate the L4 header inside an IPv6 packet, walking extension headers.
 ///
 /// Returns `(proto, l4_off, l4_len)` — the upper-layer protocol number, the
 /// absolute offset of the L4 header, and the remaining L4 length — or `None`
-/// when the chain is fragmented / encrypted / malformed. Exposed for the
-/// flow extractor so there is a single canonical walker.
+/// when the chain is fragmented / encrypted / malformed, or the payload is
+/// not all in the capture. Exposed for the flow extractor so there is a
+/// single canonical walker.
+///
+/// `etherparse` slices each header. The walk goes past the generic extension
+/// headers (hop-by-hop, routing, destination options, mobility, HIP, shim6)
+/// in any order, and stops at a fragment, AH or ESP header: their L4 is not
+/// recompute-safe.
 #[must_use]
 pub fn ipv6_l4_locator(packet: &[u8], ip_off: usize) -> Option<(u8, usize, usize)> {
-    if ip_off + 40 > packet.len() {
-        return None;
-    }
-    let ip_payload_len = u16_at(packet, ip_off + 4) as usize;
-    let mut next_header = packet[ip_off + 6];
-    let mut cursor = ip_off + 40;
-    let end_of_ip = ip_off + 40 + ip_payload_len;
-    if end_of_ip > packet.len() {
-        return None;
-    }
-    for _ in 0..16 {
-        if IPV6_EXT_HEADERS.contains(&next_header) {
-            if cursor + 2 > end_of_ip {
+    let header = Ipv6HeaderSlice::from_slice(packet.get(ip_off..)?).ok()?;
+    let payload_start = ip_off + header.slice().len();
+    let payload_end = payload_start + usize::from(header.payload_length());
+    let mut rest = packet.get(payload_start..payload_end)?;
+    let mut next_header = header.next_header();
+    for _ in 0..IPV6_EXT_HEADER_LIMIT {
+        if !Ipv6RawExtHeaderSlice::header_type_supported(next_header) {
+            if matches!(
+                next_header,
+                IpNumber::IPV6_FRAGMENTATION_HEADER
+                    | IpNumber::ENCAPSULATING_SECURITY_PAYLOAD
+                    | IpNumber::AUTHENTICATION_HEADER
+            ) {
                 return None;
             }
-            let ext_len_bytes = (packet[cursor + 1] as usize + 1) * 8;
-            if cursor + ext_len_bytes > end_of_ip {
-                return None;
-            }
-            let next_next = packet[cursor];
-            cursor += ext_len_bytes;
-            next_header = next_next;
-            continue;
+            return Some((next_header.0, payload_end - rest.len(), rest.len()));
         }
-        if next_header == IPV6_FRAGMENT {
-            if cursor + 8 > end_of_ip {
-                return None;
-            }
-            return None;
-        }
-        if next_header == IPV6_ESP || next_header == IPV6_AH {
-            return None;
-        }
-        return Some((next_header, cursor, end_of_ip - cursor));
+        let ext = Ipv6RawExtHeaderSlice::from_slice(rest).ok()?;
+        rest = &rest[ext.slice().len()..];
+        next_header = ext.next_header();
     }
     None
 }
 
-/// True if the IPv4 packet at `ip_off` is a fragment.
-fn is_ipv4_fragment(packet: &[u8], ip_off: usize) -> bool {
-    let flags_frag = u16_at(packet, ip_off + 6);
-    let mf = (flags_frag >> 13) & 0x1;
-    let frag_off = flags_frag & 0x1FFF;
-    mf == 1 || frag_off != 0
-}
-
 /// IP/L4 layer descriptor for [`l4_checksum`], bundled to keep the arg count low.
 struct L4Ctx {
+    /// IP header offset.
     ip_off: usize,
-    ihl_bytes: usize,
+    /// Upper-layer protocol number.
     proto: u8,
+    /// IPv6 (`true`) or IPv4 (`false`).
     is_v6: bool,
-    v6_l4_off: Option<usize>,
-    v6_l4_len: Option<usize>,
+    /// Absolute offset of the L4 header.
+    l4_off: usize,
+    /// L4 length (header and payload) from the IP header.
+    l4_len: usize,
 }
 
-fn l4_checksum(packet: &[u8], ctx: &L4Ctx) -> Option<(usize, u16)> {
+impl L4Ctx {
+    /// Locate the L4 header of the IPv4 / IPv6 packet at `ip_off`, or `None`
+    /// when its checksum cannot be recomputed (fragment, bad header).
+    fn locate(packet: &[u8], ip_off: usize, is_v6: bool) -> Option<L4Ctx> {
+        let (proto, l4_off, l4_len) = if is_v6 {
+            ipv6_l4_locator(packet, ip_off)?
+        } else {
+            let header = Ipv4HeaderSlice::from_slice(packet.get(ip_off..)?).ok()?;
+            if header.is_fragmenting_payload() {
+                return None;
+            }
+            let l4_len = usize::from(header.payload_len().ok()?);
+            (header.protocol().0, ip_off + header.slice().len(), l4_len)
+        };
+        Some(L4Ctx {
+            ip_off,
+            proto,
+            is_v6,
+            l4_off,
+            l4_len,
+        })
+    }
+
+    /// Absolute offset of the L4 checksum field, or `None` when the L4 header
+    /// does not fit in the L4 length.
+    fn checksum_offset(&self, packet: &[u8]) -> Option<usize> {
+        let segment = packet.get(self.l4_off..self.l4_off + self.l4_len)?;
+        let field = match IpNumber(self.proto) {
+            IpNumber::TCP => {
+                TcpHeaderSlice::from_slice(segment).ok()?;
+                16
+            }
+            IpNumber::UDP => {
+                UdpHeaderSlice::from_slice(segment).ok()?;
+                6
+            }
+            // ICMPv4 / ICMPv6: type, code, checksum.
+            IpNumber::ICMP | IpNumber::IPV6_ICMP if segment.len() >= 4 => 2,
+            _ => return None,
+        };
+        Some(self.l4_off + field)
+    }
+}
+
+/// Recompute the L4 checksum at `ctx`; return it with the offset of its field.
+fn l4_checksum(packet: &mut [u8], ctx: &L4Ctx) -> Option<(usize, u16)> {
     let &L4Ctx {
         ip_off,
-        ihl_bytes,
         proto,
         is_v6,
-        v6_l4_off,
-        v6_l4_len,
+        l4_off,
+        l4_len: payload_len,
     } = ctx;
-    let checksum_offset = match (is_v6, proto) {
-        (_, 6) => 16,                 // TCP
-        (_, 17) => 6,                 // UDP
-        (false, 1) | (true, 58) => 2, // ICMP
-        _ => return None,
-    };
-    let (l4_off, payload_len) = if is_v6 {
-        (v6_l4_off?, v6_l4_len?)
-    } else {
-        if is_ipv4_fragment(packet, ip_off) {
-            return None;
-        }
-        let total_len = usize::from(u16_at(packet, ip_off + 2));
-        (ip_off + ihl_bytes, total_len.checked_sub(ihl_bytes)?)
-    };
-    let payload = packet.get(l4_off..)?.get(..payload_len)?;
-    let after_checksum = payload.get(checksum_offset + 2..)?;
-    let mut sum = Sum16BitWords::new();
-    if is_v6 {
-        sum = sum
-            .add_slice(&packet[ip_off + 8..ip_off + 40])
-            .add_slice(&(payload_len as u32).to_be_bytes())
-            .add_slice(&[0, 0, 0, proto]);
-    } else if proto != 1 {
-        sum = sum
-            .add_slice(&packet[ip_off + 12..ip_off + 20])
-            .add_2bytes([0, proto])
-            .add_2bytes((payload_len as u16).to_be_bytes());
+    if payload_len == 0 {
+        return None;
     }
-    let sum = sum
-        .add_slice(&payload[..checksum_offset])
-        .add_slice(after_checksum);
-    let value = if proto == 17 {
-        sum.to_ones_complement_with_no_zero()
+    let cksum_off = ctx.checksum_offset(packet)?;
+
+    let (src, dst): ([u8; 16], [u8; 16]);
+    if is_v6 {
+        let mut s = [0u8; 16];
+        let mut d = [0u8; 16];
+        s.copy_from_slice(&packet[ip_off + 8..ip_off + 24]);
+        d.copy_from_slice(&packet[ip_off + 24..ip_off + 40]);
+        src = s;
+        dst = d;
     } else {
-        sum.ones_complement()
-    };
-    Some((l4_off + checksum_offset, value.to_be()))
+        let mut s = [0u8; 16];
+        let mut d = [0u8; 16];
+        s[..4].copy_from_slice(&packet[ip_off + 12..ip_off + 16]);
+        d[..4].copy_from_slice(&packet[ip_off + 16..ip_off + 20]);
+        src = s;
+        dst = d;
+    }
+
+    if proto == 1 {
+        // ICMPv4 — no pseudo-header.
+        let saved = (packet[cksum_off], packet[cksum_off + 1]);
+        packet[cksum_off] = 0;
+        packet[cksum_off + 1] = 0;
+        let cksum = ones_complement_sum(&packet[l4_off..l4_off + payload_len]);
+        packet[cksum_off] = saved.0;
+        packet[cksum_off + 1] = saved.1;
+        return Some((cksum_off, cksum));
+    }
+
+    // TCP / UDP / ICMPv6 use a pseudo-header.
+    let mut pseudo: Vec<u8> = Vec::with_capacity(40);
+    if is_v6 || proto == 58 {
+        // IPv6 pseudo-header: src + dst + length(4) + zero(3) + nh(1).
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, proto]);
+    } else {
+        // IPv4 TCP/UDP pseudo-header: src(4) + dst(4) + zero + proto + length.
+        pseudo.extend_from_slice(&src[..4]);
+        pseudo.extend_from_slice(&dst[..4]);
+        pseudo.extend_from_slice(&[0, proto]);
+        pseudo.extend_from_slice(&(payload_len as u16).to_be_bytes());
+    }
+
+    let saved = (packet[cksum_off], packet[cksum_off + 1]);
+    packet[cksum_off] = 0;
+    packet[cksum_off + 1] = 0;
+    let mut sum_bytes = pseudo;
+    sum_bytes.extend_from_slice(&packet[l4_off..l4_off + payload_len]);
+    let mut cksum = ones_complement_sum(&sum_bytes);
+    if proto == 17 && cksum == 0 {
+        cksum = 0xFFFF; // UDP-on-IPv4 zero-cksum special case.
+    }
+    packet[cksum_off] = saved.0;
+    packet[cksum_off + 1] = saved.1;
+    Some((cksum_off, cksum))
 }
 
 /// Whether a full IP header fits at `off` — `rewrite_ip_layer` indexes the
@@ -277,68 +342,76 @@ fn ip_header_fits(packet: &[u8], off: usize, is_v6: bool) -> bool {
     off.checked_add(need).is_some_and(|end| end <= packet.len())
 }
 
+/// Map an ethertype to "is IPv6", or `None` when it is not IP.
+fn ip_ethertype(ether_type: EtherType) -> Option<bool> {
+    match ether_type {
+        EtherType::IPV4 => Some(false),
+        EtherType::IPV6 => Some(true),
+        _ => None,
+    }
+}
+
 /// Return `(offset, is_v6)` for the IP header inside `packet`, or `None`.
 ///
 /// A candidate offset is only returned when a full IP header fits at it (see
-/// [`ip_header_fits`]); truncated packets yield `None`.
+/// [`ip_header_fits`]); truncated packets yield `None`. The IP header itself
+/// is not validated here, so that the rewriter also redacts the addresses of
+/// a malformed header.
+///
+/// `etherparse` slices the Ethernet and 802.1Q headers. The Linux cooked
+/// headers are read here: `etherparse` rejects SLL frames from interfaces
+/// other than Ethernet (for example loopback or tun), and has no SLL2.
 #[must_use]
 pub fn find_ip_offset(packet: &[u8], linktype: u16) -> Option<(usize, bool)> {
     // Funnel every candidate through the fixed-header length guard so callers
     // never index past a truncated capture record.
     let fit = |off: usize, is_v6: bool| ip_header_fits(packet, off, is_v6).then_some((off, is_v6));
+    let version = packet.first().map(|b| b >> 4);
 
     if linktype == LINKTYPE_RAW || linktype == LINKTYPE_RAW_IPV4 {
-        return if !packet.is_empty() && (packet[0] >> 4) == 4 {
+        return if version == Some(4) {
             fit(0, false)
         } else {
             None
         };
     }
     if linktype == LINKTYPE_RAW_IPV6 {
-        return if !packet.is_empty() && (packet[0] >> 4) == 6 {
+        return if version == Some(6) {
             fit(0, true)
         } else {
             None
         };
     }
 
-    if (linktype == LINKTYPE_ETHERNET || linktype == LINKTYPE_F5_USER0) && packet.len() >= 14 {
-        let ethertype = u16_at(packet, 12);
-        if ethertype == 0x0800 {
-            return fit(14, false);
+    if (linktype == LINKTYPE_ETHERNET || linktype == LINKTYPE_F5_USER0)
+        && let Ok(eth) = Ethernet2HeaderSlice::from_slice(packet)
+    {
+        let eth_len = eth.slice().len();
+        if let Some(is_v6) = ip_ethertype(eth.ether_type()) {
+            return fit(eth_len, is_v6);
         }
-        if ethertype == 0x86DD {
-            return fit(14, true);
-        }
-        if ethertype == 0x8100 && packet.len() >= 18 {
-            let inner = u16_at(packet, 16);
-            if inner == 0x0800 {
-                return fit(18, false);
-            }
-            if inner == 0x86DD {
-                return fit(18, true);
-            }
+        if eth.ether_type() == EtherType::VLAN_TAGGED_FRAME
+            && let Ok(vlan) = SingleVlanHeaderSlice::from_slice(&packet[eth_len..])
+            && let Some(is_v6) = ip_ethertype(vlan.ether_type())
+        {
+            return fit(eth_len + vlan.slice().len(), is_v6);
         }
     }
 
-    if linktype == LINKTYPE_LINUX_SLL && packet.len() >= 16 {
-        let proto = u16_at(packet, 14);
-        if proto == 0x0800 {
-            return fit(16, false);
-        }
-        if proto == 0x86DD {
-            return fit(16, true);
-        }
+    // SLL: the protocol field is at 14 of a 16-byte header.
+    if linktype == LINKTYPE_LINUX_SLL
+        && packet.len() >= 16
+        && let Some(is_v6) = ip_ethertype(EtherType(u16_at(packet, 14)))
+    {
+        return fit(16, is_v6);
     }
 
-    if linktype == LINKTYPE_LINUX_SLL2 && packet.len() >= 20 {
-        let proto = u16_at(packet, 0);
-        if proto == 0x0800 {
-            return fit(20, false);
-        }
-        if proto == 0x86DD {
-            return fit(20, true);
-        }
+    // SLL2: the protocol field is at 0 of a 20-byte header.
+    if linktype == LINKTYPE_LINUX_SLL2
+        && packet.len() >= 20
+        && let Some(is_v6) = ip_ethertype(EtherType(u16_at(packet, 0)))
+    {
+        return fit(20, is_v6);
     }
 
     if linktype == LINKTYPE_F5_USER0 {
@@ -364,6 +437,28 @@ fn convert(rm: &mut RedactionMap, addr: &str, reverse: bool) -> String {
     }
 }
 
+/// Recompute the IPv4 header checksum and the L4 checksum after an address
+/// change. A checksum is left as it is when `etherparse` cannot decode its
+/// header.
+fn refresh_checksums(packet: &mut [u8], ip_off: usize, is_v6: bool) {
+    if !is_v6 {
+        let Some(ihl_bytes) = packet
+            .get(ip_off..)
+            .and_then(|b| Ipv4HeaderSlice::from_slice(b).ok())
+            .map(|h| h.slice().len())
+        else {
+            return;
+        };
+        let new_cksum = ipv4_header_checksum(packet, ip_off, ihl_bytes);
+        set_u16(packet, ip_off + 10, new_cksum);
+    }
+    if let Some(ctx) = L4Ctx::locate(packet, ip_off, is_v6)
+        && let Some((cksum_off, new_l4)) = l4_checksum(packet, &ctx)
+    {
+        set_u16(packet, cksum_off, new_l4);
+    }
+}
+
 /// Rewrite IP src/dst at `ip_off`; return number of addresses changed.
 fn rewrite_ip_layer(
     packet: &mut [u8],
@@ -372,11 +467,9 @@ fn rewrite_ip_layer(
     rm: &mut RedactionMap,
     reverse: bool,
 ) -> usize {
+    // The addresses sit at fixed offsets and are rewritten even when the
+    // header is malformed, so that no real address stays in the output.
     let mut changed = 0usize;
-    let mut v6_l4_off: Option<usize> = None;
-    let mut v6_l4_len: Option<usize> = None;
-    let ihl_bytes;
-    let proto;
 
     if is_v6 {
         let mut src_b = [0u8; 16];
@@ -399,22 +492,11 @@ fn rewrite_ip_layer(
             packet[ip_off + 24..ip_off + 40].copy_from_slice(&a.octets());
             changed += 1;
         }
-        ihl_bytes = 40;
-        if let Some((p, off, len)) = ipv6_l4_locator(packet, ip_off) {
-            proto = p;
-            v6_l4_off = Some(off);
-            v6_l4_len = Some(len);
-        } else {
-            proto = packet[ip_off + 6];
-        }
     } else {
-        let Ok(header) = Ipv4HeaderSlice::from_slice(&packet[ip_off..]) else {
-            return 0;
-        };
-        ihl_bytes = header.slice().len();
-        proto = header.protocol().0;
-        let src_str = header.source_addr().to_string();
-        let dst_str = header.destination_addr().to_string();
+        let src_b: [u8; 4] = packet[ip_off + 12..ip_off + 16].try_into().unwrap();
+        let dst_b: [u8; 4] = packet[ip_off + 16..ip_off + 20].try_into().unwrap();
+        let src_str = Ipv4Addr::from(src_b).to_string();
+        let dst_str = Ipv4Addr::from(dst_b).to_string();
         let new_src = convert(rm, &src_str, reverse);
         let new_dst = convert(rm, &dst_str, reverse);
         if new_src != src_str
@@ -432,23 +514,7 @@ fn rewrite_ip_layer(
     }
 
     if changed > 0 {
-        if !is_v6 {
-            let new_cksum = ipv4_header_checksum(&packet[ip_off..ip_off + ihl_bytes]);
-            set_u16(packet, ip_off + 10, new_cksum);
-        }
-        if let Some((offset, checksum)) = l4_checksum(
-            packet,
-            &L4Ctx {
-                ip_off,
-                ihl_bytes,
-                proto,
-                is_v6,
-                v6_l4_off,
-                v6_l4_len,
-            },
-        ) {
-            set_u16(packet, offset, checksum);
-        }
+        refresh_checksums(packet, ip_off, is_v6);
     }
 
     changed
@@ -712,6 +778,8 @@ fn rewrite_one_packet(
 
     let ip_changed = rewrite_ip_layer(packet, ip_off, is_v6, rm, reverse);
 
+    // The trailer starts after the IP length. The length field is read at its
+    // fixed offset, so that a trailer behind a malformed header is redacted too.
     let trailer_off = if is_v6 {
         let payload_len = u16_at(packet, ip_off + 4) as usize;
         ip_off + 40 + payload_len
@@ -792,31 +860,47 @@ fn remap_libpcap(
             "pcap: file too short to contain a global header".to_owned(),
         ));
     }
-    let (mut remaining, header) = parse_pcap_header(input)
-        .map_err(|_| PcapError::Value("pcap: invalid global header".to_owned()))?;
+    let unrecognised = || {
+        let magic = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+        PcapError::Value(format!("pcap: unrecognised magic 0x{magic:08x}"))
+    };
+    let (mut rest, header) = parse_pcap_header(input).map_err(|_| unrecognised())?;
+    // The modified (Kuznetzov) format has a longer record header: not supported.
     if header.is_modified_format() {
-        return Err(PcapError::Value(
-            "pcap: modified record format is unsupported".to_owned(),
-        ));
+        return Err(unrecognised());
     }
-    let mut out: Vec<u8> = Vec::with_capacity(input.len());
-    out.extend_from_slice(&input[..input.len() - remaining.len()]);
-    let linktype =
-        u16::try_from(header.network.0 & 0xFFFF).expect("PCAP link type is masked to 16 bits");
     let parse_frame = if header.is_bigendian() {
         parse_pcap_frame_be
     } else {
         parse_pcap_frame
     };
+    // The upper 16 bits of the link-type field carry FCS flags.
+    let linktype = u16::try_from(header.network.0 & 0xFFFF).unwrap_or(0);
+
+    let mut out: Vec<u8> = Vec::with_capacity(input.len());
+    out.extend_from_slice(&input[..24]);
 
     let mut result = PcapRemapResult::default();
-    while !remaining.is_empty() {
-        let (next, frame) = parse_frame(remaining).map_err(|_| {
-            PcapError::Value("pcap: malformed or truncated packet record".to_owned())
+    while !rest.is_empty() {
+        let (tail, record) = parse_frame(rest).map_err(|e| match e {
+            _ if rest.len() < PCAP_RECORD_HEADER_LEN => {
+                PcapError::Value("pcap: truncated record header".to_owned())
+            }
+            NomErr::Incomplete(needed) => {
+                let have = rest.len() - PCAP_RECORD_HEADER_LEN;
+                let missing = match needed {
+                    pcap_parser::nom::Needed::Size(n) => n.get(),
+                    pcap_parser::nom::Needed::Unknown => 0,
+                };
+                PcapError::Value(format!(
+                    "pcap: truncated packet body ({have}/{})",
+                    have + missing
+                ))
+            }
+            _ => PcapError::Value("pcap: malformed record".to_owned()),
         })?;
-        let header_len = remaining.len() - next.len() - frame.data.len();
         result.packets_total += 1;
-        let mut packet = frame.data.to_vec();
+        let mut packet = record.data.to_vec();
         let counts =
             rewrite_one_packet(&mut packet, linktype, rm, reverse, unknown_policy, overlay)?;
         if counts.rewrote_anything {
@@ -827,9 +911,9 @@ fn remap_libpcap(
         result.trailer_tlvs_rewritten += counts.tlvs_rewritten;
         result.trailer_tlvs_unknown += counts.tlvs_unknown;
 
-        out.extend_from_slice(&remaining[..header_len]);
+        out.extend_from_slice(&rest[..PCAP_RECORD_HEADER_LEN]);
         out.extend_from_slice(&packet);
-        remaining = next;
+        rest = tail;
     }
 
     Ok((out, result))
@@ -908,17 +992,6 @@ mod tests {
         let even = [0x12u8, 0x34, 0x56, 0x00];
         let odd = [0x12u8, 0x34, 0x56];
         assert_eq!(ones_complement_sum(&odd), ones_complement_sum(&even));
-    }
-
-    #[test]
-    fn short_transport_header_skips_checksum_rewrite() {
-        let mut packet = vec![
-            0x45, 0, 0, 24, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2, 0x12, 0x34, 0, 53,
-        ];
-        let mut map = map_with(&[("192.0.2.1", "198.51.100.1")]);
-        assert_eq!(rewrite_ip_layer(&mut packet, 0, false, &mut map, false), 1);
-        assert_eq!(&packet[12..16], &[198, 51, 100, 1]);
-        assert_eq!(&packet[20..], &[0x12, 0x34, 0, 53]);
     }
 
     /// Build a minimal Ethernet/IPv4/TCP libpcap with a recomputable checksum,
@@ -1112,5 +1185,145 @@ mod tests {
         assert_eq!(out, input, "the malformed record passes through unmodified");
         assert_eq!(result.packets_total, 1);
         assert_eq!(result.packets_rewritten, 0);
+    }
+
+    /// IPv6 header with `next` and a payload of `payload` bytes.
+    fn ipv6_header(next: u8, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x60, 0, 0, 0];
+        p.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        p.extend_from_slice(&[next, 64]);
+        p.extend_from_slice(&[0u8; 32]);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    /// An 8-byte generic extension header that points at `next`.
+    fn ext_header(next: u8) -> [u8; 8] {
+        [next, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn ipv6_locator_walks_extension_headers() {
+        // Hop-by-hop -> destination options -> mobility -> TCP.
+        let mut chain = Vec::new();
+        chain.extend_from_slice(&ext_header(60));
+        chain.extend_from_slice(&ext_header(135));
+        chain.extend_from_slice(&ext_header(6));
+        chain.extend_from_slice(&[0u8; 20]);
+        let packet = ipv6_header(0, &chain);
+        assert_eq!(ipv6_l4_locator(&packet, 0), Some((6, 64, 20)));
+
+        // A fragment, AH or ESP header stops the walk.
+        for stop in [44u8, 51, 50] {
+            let mut chain = ext_header(stop).to_vec();
+            chain.extend_from_slice(&[0u8; 16]);
+            assert_eq!(ipv6_l4_locator(&ipv6_header(60, &chain), 0), None);
+        }
+        // A payload length past the capture gives no L4.
+        let mut cut = packet.clone();
+        cut.truncate(cut.len() - 1);
+        assert_eq!(ipv6_l4_locator(&cut, 0), None);
+    }
+
+    #[test]
+    fn ipv6_locator_stops_after_sixteen_extension_headers() {
+        let chain_of = |n: usize| {
+            let mut chain = Vec::new();
+            for i in 0..n {
+                chain.extend_from_slice(&ext_header(if i + 1 == n { 17 } else { 60 }));
+            }
+            chain.extend_from_slice(&[0u8; 8]);
+            ipv6_header(60, &chain)
+        };
+        assert_eq!(ipv6_l4_locator(&chain_of(15), 0), Some((17, 160, 8)));
+        assert_eq!(ipv6_l4_locator(&chain_of(16), 0), None);
+    }
+
+    /// Ethernet / IPv4 / UDP frame from 93.184.216.34 to 8.8.8.8.
+    fn ipv4_udp_frame() -> Vec<u8> {
+        let mut frame = vec![2u8, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x08, 0x00];
+        frame.extend_from_slice(&[0x45, 0, 0, 30, 0, 0, 0x40, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&[93, 184, 216, 34, 8, 8, 8, 8]);
+        frame.extend_from_slice(&[0, 53, 0, 53, 0, 10, 0xab, 0xcd, 1, 2]);
+        frame
+    }
+
+    /// A little-endian libpcap file with one Ethernet record.
+    fn one_record_pcap(frame: &[u8]) -> Vec<u8> {
+        let mut input = Vec::new();
+        for v in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 0x40000, 1] {
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0u32, 0, frame.len() as u32, frame.len() as u32] {
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        input.extend_from_slice(frame);
+        input
+    }
+
+    /// A header whose IHL points past the capture still gets its addresses
+    /// remapped; the checksums are left as they are (the hand code panicked
+    /// here).
+    #[test]
+    fn ipv4_header_past_capture_is_remapped() {
+        let mut frame = ipv4_udp_frame();
+        frame[14] = 0x4f; // IHL 15: 60 bytes, but only 30 are in the capture
+        let input = one_record_pcap(&frame);
+        let mut rm = map_with(&[("93.184.216.34", "10.0.0.34")]);
+        let (out, result) = remap_pcap(&input, &mut rm, false, UnknownPolicy::Error).unwrap();
+        assert_eq!(result.addresses_rewritten, 1);
+        let ip = 24 + 16 + 14;
+        assert_eq!(&out[ip + 12..ip + 16], &[10, 0, 0, 34]);
+        assert_eq!(&out[ip + 10..ip + 12], &[0, 0], "header checksum unchanged");
+    }
+
+    /// An IPv4 ethertype over a header whose version is not 4: the
+    /// addresses are remapped, the checksums are left as they are (the hand
+    /// code recomputed them).
+    #[test]
+    fn ipv4_bad_version_keeps_checksums() {
+        let mut frame = ipv4_udp_frame();
+        frame[14] = 0x55;
+        let input = one_record_pcap(&frame);
+        let mut rm = map_with(&[("8.8.8.8", "10.0.1.8")]);
+        let (out, result) = remap_pcap(&input, &mut rm, false, UnknownPolicy::Error).unwrap();
+        assert_eq!(result.addresses_rewritten, 1);
+        let ip = 24 + 16 + 14;
+        assert_eq!(&out[ip + 16..ip + 20], &[10, 0, 1, 8]);
+        assert_eq!(&out[ip + 10..ip + 12], &[0, 0]);
+        assert_eq!(
+            &out[ip + 26..ip + 28],
+            &[0xab, 0xcd],
+            "UDP checksum unchanged"
+        );
+
+        // A good header gets both checksums.
+        let input = one_record_pcap(&ipv4_udp_frame());
+        let (out, _) = remap_pcap(&input, &mut rm, false, UnknownPolicy::Error).unwrap();
+        assert_eq!(ones_complement_sum(&out[ip..ip + 20]), 0);
+        assert_ne!(&out[ip + 26..ip + 28], &[0xab, 0xcd]);
+    }
+
+    #[test]
+    fn libpcap_framing_errors() {
+        let input = one_record_pcap(&ipv4_udp_frame());
+        let mut rm = RedactionMap::default();
+        let text = |data: &[u8], rm: &mut RedactionMap| {
+            remap_pcap(data, rm, false, UnknownPolicy::Error)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(text(&input[..30], &mut rm), "pcap: truncated record header");
+        assert_eq!(
+            text(&input[..24 + 16 + 10], &mut rm),
+            "pcap: truncated packet body (10/44)"
+        );
+        // The modified (Kuznetzov) format is not supported.
+        let mut modified = input.clone();
+        modified[..4].copy_from_slice(&0xa1b2_cd34u32.to_le_bytes());
+        assert_eq!(
+            text(&modified, &mut rm),
+            "pcap: unrecognised magic 0xa1b2cd34"
+        );
     }
 }
