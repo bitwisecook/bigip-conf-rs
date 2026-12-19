@@ -40,10 +40,10 @@ pub mod wireshark_profile;
 /// Shared object schema and version-scoped native capability evidence.
 pub use bigip_conf_tree::schema;
 
+/// The reader for the output of tmsh `show`, with `field-fmt` and without it.
+pub use bigip_conf_tree::tmsh::show;
 pub use bigip_conf_tree::{
     canonical, jsonfmt, links, model, parser, profile_graph, range, refs, value,
 };
-/// The reader for the output of tmsh `show`, with `field-fmt` and without it.
-pub use bigip_conf_tree::tmsh::show;
 pub use error::BigipError;
 pub use range::{Position, Range};
