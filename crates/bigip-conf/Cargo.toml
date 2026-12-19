@@ -25,7 +25,7 @@ tcl-syntax = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-inte
 tcl-sslictcl = { git = "https://github.com/bitwisecook/tcl-lsp", tag = "bigip-integration-v1" }
 serde = { workspace = true }
 serde_json = "1"
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 fluent-uri = "0.4"
 cyclonedx-bom = { version = "0.9", optional = true }
 regex = "1"
