@@ -53,3 +53,46 @@ fn graph_edges() {
     assert!(has("\tirule:pool\tltm_pool"));
     assert!(has("\tirule:class\tltm_data_group_internal"));
 }
+
+/// BIG-IP merges two definitions of one object in load order: the later pool
+/// wins, and the iRule stays.
+#[test]
+fn two_definitions_give_one_node_with_the_merged_links() {
+    let files = [
+        (
+            "bigip_base.conf",
+            "ltm pool /T/old { }\nltm pool /T/new { }\n\
+             ltm rule /T/gate {\nwhen HTTP_REQUEST { }\n}\n\
+             ltm virtual /T/front {\n    destination /T/192.0.2.10:80\n    pool /T/old\n    rules {\n        /T/gate\n    }\n}\n",
+        ),
+        (
+            "bigip.conf",
+            "ltm virtual /T/front {\n    destination /T/192.0.2.10:80\n    pool /T/new\n}\n",
+        ),
+    ];
+    let view = read_view("test", &files).expect("view").view;
+    let export = export_graph(&view, &files, "json", &[], false, None).expect("export");
+    let value: serde_json::Value = serde_json::from_str(&export.text).expect("json");
+    let nodes = value["nodes"].as_array().expect("nodes");
+    let fronts = nodes
+        .iter()
+        .filter(|node| node.to_string().contains("/T/front"));
+    assert_eq!(fronts.count(), 1, "{}", export.text);
+    let links: Vec<String> = edge_lines(&export.text)
+        .iter()
+        .map(|line| {
+            line.split('\t')
+                .skip(1)
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(
+        links
+            .iter()
+            .any(|link| link.contains("/T/new default-pool"))
+    );
+    assert!(links.iter().any(|link| link.contains("/T/gate rules")));
+}
