@@ -36,5 +36,7 @@ mod link_extract;
 mod resolve_kind;
 #[path = "integration/stats.rs"]
 mod stats;
+// It runs bash.
+#[cfg(unix)]
 #[path = "integration/tmsh_emit.rs"]
 mod tmsh_emit;
