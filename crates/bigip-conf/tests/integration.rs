@@ -3,7 +3,7 @@
 
 //! Consolidated integration suite for the BIG-IP configuration model.
 //!
-//! One binary for all nine suites. Every `tests/*.rs` is otherwise its own
+//! One binary for all these suites. Every `tests/*.rs` is otherwise its own
 //! binary statically linking the whole dependency graph, and five of these
 //! files held a single test each — five full link steps to run five tests. The
 //! suites are independent and share no state, so nothing is lost by sharing a
@@ -36,3 +36,7 @@ mod link_extract;
 mod resolve_kind;
 #[path = "integration/stats.rs"]
 mod stats;
+// It runs bash.
+#[cfg(unix)]
+#[path = "integration/tmsh_emit.rs"]
+mod tmsh_emit;
