@@ -15,6 +15,7 @@
 //! uses), so iRule bodies / monitor send-recv strings / profile bodies
 //! survive the round-trip.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::model::{
@@ -708,6 +709,16 @@ fn quote(value: &str) -> String {
     bigip_conf_tree::objects::quote(value).into_owned()
 }
 
+/// A text that the shell gives to tmsh without a change.
+fn shell_word(text: &str) -> Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:%@+,=".contains(c);
+    if text.chars().all(plain) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("'{}'", text.replace('\'', r"'\''")))
+    }
+}
+
 fn render_node(verb: &str, node: &BigipNode) -> String {
     let mut fields = Vec::new();
     if let Some(addr) = &node.address {
@@ -790,9 +801,11 @@ fn render_monitor(
         })
         .map_or("", String::as_str);
     let props = extract_block_properties(text);
+    // Each value is still as the source wrote it, with its quotes. tmsh takes
+    // the same form, but the shell reads the line first.
     let body = props
         .iter()
-        .map(|(k, v)| format!("{k} {}", quote(v)))
+        .map(|(k, v)| format!("{k} {}", shell_word(v)).trim_end().to_owned())
         .collect::<Vec<_>>()
         .join(" ");
     let head = format!(
