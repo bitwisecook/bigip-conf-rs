@@ -790,9 +790,11 @@ fn render_monitor(
         })
         .map_or("", String::as_str);
     let props = extract_block_properties(text);
+    // Each value is still as the source wrote it, with its quotes, and tmsh
+    // takes the same form.
     let body = props
         .iter()
-        .map(|(k, v)| format!("{k} {}", quote(v)))
+        .map(|(k, v)| format!("{k} {v}").trim_end().to_owned())
         .collect::<Vec<_>>()
         .join(" ");
     let head = format!(
