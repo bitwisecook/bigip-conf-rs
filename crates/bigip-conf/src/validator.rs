@@ -1004,9 +1004,10 @@ fn factory_object_identity(module: &str, object_type: &str, name: &str) -> Strin
     format!("{module}\0{object_type}\0{name}")
 }
 
-/// BIGIP6014: duplicate declarations are ambiguous even when the source
-/// parser's last-write-wins model can continue. The registry kind prevents two
-/// unrelated object families that happen to share a path from being conflated.
+/// BIGIP6014: BIG-IP 21.1 merges the definitions of one object, so the result
+/// is in no single place of the source. The parser of this crate keeps only
+/// the last one. The registry kind prevents two unrelated object families that
+/// happen to share a path from being conflated.
 fn check_duplicate_registry_objects(config: &BigipConfig, out: &mut Vec<ConfigDiagnostic>) {
     let registry = tcl_registry::bigip::BigipRegistry::build();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
@@ -1018,8 +1019,8 @@ fn check_duplicate_registry_objects(config: &BigipConfig, out: &mut Vec<ConfigDi
             out.push(ConfigDiagnostic {
                 code: DiagCode::Bigip6014.as_str().to_owned(),
                 message: format!(
-                    "Duplicate {} declaration for '{}'; retain one authoritative object definition.",
-                    object.object_type, object.identifier
+                    "'{}' has more than one {} {} definition, so its settings are ambiguous. BIG-IP merges them in load order: a later value wins, and a setting that the later definition leaves out stays. Keep one definition with all the settings.",
+                    object.identifier, object.module, object.object_type
                 ),
                 severity: DiagSeverity::Warning,
                 subject: ConfigDiagnosticSubject::Object,
@@ -1434,6 +1435,12 @@ mod tests {
             .collect();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].subject, ConfigDiagnosticSubject::Object);
+        let message = &diagnostics[0].message;
+        assert!(
+            message.starts_with("'/Tenant/p' has more than one ltm pool definition")
+                && message.contains("ambiguous"),
+            "{message}"
+        );
     }
 
     #[test]
