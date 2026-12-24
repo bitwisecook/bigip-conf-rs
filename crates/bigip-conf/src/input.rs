@@ -3,6 +3,8 @@
 
 //! Parse configuration text from files, stdin, and archives.
 
+use std::path::Path;
+
 use crate::parser::{BigipConfig, parse_bigip_conf};
 pub use bigip_archive_input::{
     ConfigSource, DEFAULT_PASSPHRASE_ENV, PassphraseOptions, PathError, read_path, read_source,
@@ -27,7 +29,7 @@ pub struct LoadedConfig {
 /// read via [`read_path`] and parsed with the
 /// `Common` default partition.
 pub fn load_paths(
-    paths: &[String],
+    paths: &[impl AsRef<Path>],
     opts: &PassphraseOptions,
 ) -> Result<Vec<LoadedConfig>, PathError> {
     let mut out = Vec::with_capacity(paths.len());
@@ -36,6 +38,7 @@ pub fn load_paths(
             uri,
             source,
             extracted_from_ucs,
+            ..
         } = read_source(p, false, opts)?;
         let config = parse_bigip_conf(&source, "Common");
         out.push(LoadedConfig {

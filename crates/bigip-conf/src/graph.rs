@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 use bigip_object::graph::NodeId;
 use bigip_object::{Direction, Kind, Object, Reached, Via, View};
+use tcl_bigip_schema::default_registry;
 use tcl_lexer::LineIndex;
-use tcl_registry::bigip::default_registry;
 
 use crate::BigipError;
 use crate::range::Range;

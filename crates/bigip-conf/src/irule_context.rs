@@ -6,7 +6,7 @@
 //! For one `ltm rule`, [`build_irule_context`] walks the rule body and resolves
 //! every BIG-IP object it references (pools, data groups, persistence, SNAT
 //! pools, profiles, monitors, nodes, called rules), plus a one-hop transitive
-//! expansion (pool members → nodes; pool monitor → monitor). The resulting
+//! expansion from pool members to nodes and from monitor rules to monitors. The resulting
 //! [`IruleContextBundle`] renders to JSON ([`context_bundle_to_json`] /
 //! [`bundles_to_json`]) or a Tcl-flavoured text block
 //! ([`context_bundle_to_text`]).
@@ -27,6 +27,7 @@ use crate::model::{
 };
 use crate::parser::driver::{BigipConfig, Placed};
 use crate::range::Range;
+use crate::value::MonitorExpression;
 
 // Minimal insertion-ordered JSON (with `null`)
 //
@@ -272,32 +273,15 @@ impl<'a> ConfigView<'a> {
 /// `default_partition`-qualified,
 /// then `/Common/`, then a suffix match against any partition.
 fn resolve_in<T>(name: &str, entries: &[(&str, &T)], default_partition: &str) -> Option<usize> {
-    if let Some(i) = entries.iter().position(|e| e.0 == name) {
-        return Some(i);
-    }
-    if !name.starts_with('/') {
-        // `(default_partition or "Common").strip("/")`
-        let base = if default_partition.is_empty() {
-            "Common"
-        } else {
-            default_partition
-        };
-        let partition = base.trim_matches('/');
-        if !partition.is_empty() {
-            let candidate = format!("/{partition}/{name}");
-            if let Some(i) = entries.iter().position(|e| e.0 == candidate) {
-                return Some(i);
-            }
-        }
-        if partition != "Common" {
-            let candidate = format!("/Common/{name}");
-            if let Some(i) = entries.iter().position(|e| e.0 == candidate) {
-                return Some(i);
-            }
-        }
-    }
-    let suffix = format!("/{name}");
-    entries.iter().position(|e| e.0.ends_with(&suffix))
+    crate::object_names::object_name_candidates(
+        name,
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.0, index)),
+        crate::object_names::ObjectNamePolicy::Configuration { default_partition },
+    )
+    .first_in_order()
 }
 
 // Source slicing
@@ -381,8 +365,8 @@ fn slice_for(range: Option<&Range>, source: Option<&str>) -> Option<String> {
 /// Walk `rule` and return every BIG-IP object it references.
 ///
 /// `merged` is the config (or merged union of configs) references resolve
-/// against. `transitive` expands one level deeper (pool members → nodes, pool
-/// monitor → monitor). `src_text` is the original config text used to record
+/// against. `transitive` expands pool members to nodes and pool and member
+/// monitor rules to monitors. `src_text` is the original config text used to record
 /// each object's source slice (typically `origin_source(sources, origin)`);
 /// pass `None` to skip slicing. `registry` is the iRules command registry used
 /// by the object-reference walker.
@@ -401,7 +385,7 @@ pub fn build_irule_context(
     builder.record_slice(&rule.full_path, rule.range.as_ref());
 
     let mut seen: HashSet<(&str, String)> = HashSet::new();
-    for reference in extract_irules_object_references(&rule.source, None, registry) {
+    for reference in extract_irules_object_references(&rule.source, None, registry.facts()) {
         let Some(kind) = classify_kind(&reference.kinds) else {
             continue;
         };
@@ -587,27 +571,35 @@ impl<'a> ContextBuilder<'a> {
         self.record_slice(path, obj.range.as_ref());
     }
 
-    /// Expand one level deeper: pool members → nodes; pool monitor → monitor.
+    /// Resolve nodes and monitors referenced by the collected pools and members.
     fn collect_transitive(&mut self, view: &ConfigView) {
         let referenced_pools: Vec<BigipPool> =
             self.pools.entries.iter().map(|(_, p)| p.clone()).collect();
         let part = view.default_partition;
         for pool in &referenced_pools {
             for member in member_iter(pool) {
-                let node_name = member
-                    .name
-                    .rsplit_once(':')
-                    .map_or(member.name.as_str(), |(n, _)| n);
+                let node_name = crate::value::MemberKey::try_parse(&member.name)
+                    .map_or(member.name.as_str(), |key| key.node);
                 let mut m = std::mem::take(&mut self.nodes);
                 let _ = self.resolve_into(&mut m, &view.nodes, node_name, part);
                 self.nodes = m;
             }
-            if !pool.monitor.is_empty() {
-                let first = pool.monitor.split(' ').next().unwrap_or("");
-                let mut m = std::mem::take(&mut self.monitors);
-                let _ = self.resolve_into(&mut m, &view.monitors, first, part);
-                self.monitors = m;
+            let partition =
+                crate::object_names::object_path_partition(&pool.full_path).unwrap_or(part);
+            let rules = std::iter::once(pool.monitor.as_str())
+                .chain(member_iter(pool).map(|member| member.monitor.as_str()));
+            let mut monitors = std::mem::take(&mut self.monitors);
+            for expression in rules.filter_map(MonitorExpression::try_parse) {
+                for name in expression.monitors {
+                    if self
+                        .resolve_into(&mut monitors, &view.monitors, &name, partition)
+                        .is_none()
+                    {
+                        self.push_unresolved("monitor", &name);
+                    }
+                }
             }
+            self.monitors = monitors;
         }
     }
 

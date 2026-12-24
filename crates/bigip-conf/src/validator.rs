@@ -28,15 +28,18 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use tcl_bigip_schema::base_objects::base_object_identities;
+use tcl_bigip_schema::profile_defaults::{BigipVersion, profile_field_defaults};
 use tcl_core_types::DiagCode;
-use tcl_irules::extract_irules_event_handlers;
+use tcl_irules::{
+    IrulesEventHandler, OriginalIrulesSourceContext, extract_original_irules_event_handlers,
+};
 use tcl_lexer::LineIndex;
-use tcl_registry::base_objects::base_object_identities;
-use tcl_registry::profile_defaults::{BigipVersion, profile_field_defaults};
 use tcl_registry::profiles::ProfileFacts;
 use tcl_registry::relation::RelationVerdict;
 
 use crate::canonical::Canon;
+use crate::hud_chain::registry_profile_name;
 use crate::lint::{ModelView, resolve_name};
 use crate::model::{BigipVirtualServer, ProfileType};
 use crate::parser::driver::BigipConfig;
@@ -45,8 +48,10 @@ use crate::parser::helpers::{
 };
 use crate::profile_graph::ConfiguredProfiles;
 use crate::range::Range;
-use crate::value::MonitorExpression;
-use bigip_conf_tree::names::{clean_reference_name as clean_name, reference_candidates};
+use crate::value::{
+    Address, ConfigurationAddress, FQDN, IPAddress, MonitorExpression, read_address_property,
+};
+use bigip_conf_tree::names::{clean_reference_name as clean_name, normalise_reference_for_kind};
 
 mod datagroup_enumeration;
 mod datagroup_prefix;
@@ -82,6 +87,7 @@ pub const BIGIP_DIAGNOSTIC_CODES: &[DiagCode] = &[
     DiagCode::Bigip6012,
     DiagCode::Bigip6013,
     DiagCode::Bigip6014,
+    DiagCode::Bigip6015,
     DiagCode::Bigip6038,
     DiagCode::Bigip6039,
     DiagCode::Bigip6040,
@@ -350,18 +356,18 @@ fn iter_class_dg_references(source: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Profile types attached to a virtual server.
+/// Profile types attached to a virtual server, including profiles of the
+/// shipped base configuration that the supplied files only reference.
 fn profile_types_for_virtual(
     view: &ModelView<'_>,
     vs: &crate::model::BigipVirtualServer,
 ) -> Vec<ProfileType> {
     let mut types: Vec<ProfileType> = Vec::new();
-    for pref in vs.profiles.paths() {
-        if let Some(resolved) = resolve_name(&pref, &view.profiles, view.default_partition)
-            && let Some(p) = view.profiles.get(&resolved)
-            && !types.contains(&p.profile_type)
+    for (_, _, kind, _) in crate::hud_chain::attached_profile_types(view, vs) {
+        if let Some(kind) = kind
+            && !types.contains(&kind)
         {
-            types.push(p.profile_type);
+            types.push(kind);
         }
     }
     types
@@ -395,6 +401,106 @@ fn check_irule_data_groups(
                 range: ranges.range(start, end),
             });
         }
+    }
+}
+
+fn check_irule_ip_group_items(
+    rule: &crate::model::BigipRule,
+    view: &ModelView<'_>,
+    context: &OriginalIrulesSourceContext,
+    ranges: &RuleRanges<'_>,
+    out: &mut Vec<ConfigDiagnostic>,
+) {
+    use tcl_syntax::irules_address::AddressOperand;
+
+    for (_, words) in context.source_vectors() {
+        let Some(reference) = words
+            .with_source_schema(context.context_registry(), |selected| {
+                selected.authored_source_configuration_reference_operand()
+            })
+            .flatten()
+            .filter(|reference| !reference.selection_unknown)
+        else {
+            continue;
+        };
+        let Some(item) = reference.comparison_item else {
+            continue;
+        };
+        let literal_at =
+            |index: usize| std::str::from_utf8(words.arguments().get(index)?.literal_bytes()?).ok();
+        let Some(name) = literal_at(reference.argument) else {
+            continue;
+        };
+        let Some(group) = crate::object_names::owner_partition_reference_paths(
+            name,
+            &rule.full_path,
+            view.default_partition,
+        )
+        .into_iter()
+        .find_map(|path| view.data_groups.get(&path))
+        .filter(|group| group.value_type == "ip") else {
+            continue;
+        };
+        let Some(value) = literal_at(item) else {
+            continue;
+        };
+        if AddressOperand::parse(value).is_some() {
+            continue;
+        }
+        let Some(operand) = words.operands().get(item).and_then(Option::as_ref) else {
+            continue;
+        };
+        let span = operand.span();
+        out.push(ConfigDiagnostic {
+            code: DiagCode::Bigip6015.as_str().to_owned(),
+            message: format!(
+                "Invalid literal IP match item '{value}' for IP-type data-group '{}'.",
+                group.full_path
+            ),
+            severity: DiagSeverity::Warning,
+            subject: ConfigDiagnosticSubject::IRule,
+            range: ranges.range(span.start() as usize, span.end() as usize),
+        });
+    }
+}
+
+fn check_signed_data_group_items(
+    rule: &crate::model::BigipRule,
+    group_keys: &crate::model::DataGroupKeys<'_>,
+    default_partition: &str,
+    context: &OriginalIrulesSourceContext,
+    ranges: &RuleRanges<'_>,
+    out: &mut Vec<ConfigDiagnostic>,
+) {
+    for finding in context.signed_data_group_diagnostics() {
+        let Some(comparison) = &finding.evidence.signed_data_group_comparison else {
+            continue;
+        };
+        let known_key = group_keys.unsigned_key_in(
+            &comparison.group,
+            &rule.full_path,
+            default_partition,
+            &comparison.unsigned_keys,
+        );
+        let (severity, message) = known_key.map_or_else(
+            || (DiagSeverity::Hint, finding.message.clone()),
+            |key| {
+                (
+                    DiagSeverity::Warning,
+                    format!(
+                        "{} Configured key {key} is outside the item's signed range.",
+                        finding.message
+                    ),
+                )
+            },
+        );
+        out.push(ConfigDiagnostic {
+            code: finding.code.as_str().to_owned(),
+            message,
+            severity,
+            subject: ConfigDiagnosticSubject::IRule,
+            range: ranges.range(finding.span.start() as usize, finding.span.end() as usize),
+        });
     }
 }
 
@@ -504,10 +610,16 @@ fn check_virtual_rules(view: &ModelView<'_>, out: &mut Vec<ConfigDiagnostic>) {
     }
 }
 
+/// The event handlers each iRule declares, by the rule's full path.
+pub(crate) type EventHandlers = BTreeMap<String, Vec<IrulesEventHandler>>;
+
 /// BIGIP6012: two or more iRules attached to a virtual server handle the same
-/// event at the same effective priority.
-fn check_virtual_rule_priority_conflicts(view: &ModelView<'_>, out: &mut Vec<ConfigDiagnostic>) {
-    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+/// authored event and priority under the selected Registry policy.
+fn check_virtual_rule_priority_conflicts(
+    view: &ModelView<'_>,
+    event_handlers: &EventHandlers,
+    out: &mut Vec<ConfigDiagnostic>,
+) {
     for (_path, vs) in view.virtual_servers.iter() {
         let mut handlers: BTreeMap<(String, u16), BTreeSet<String>> = BTreeMap::new();
         for rule_ref in vs.rules.paths() {
@@ -518,9 +630,9 @@ fn check_virtual_rule_priority_conflicts(view: &ModelView<'_>, out: &mut Vec<Con
             let Some(rule) = view.rules.get(&resolved) else {
                 continue;
             };
-            for handler in extract_irules_event_handlers(&rule.source, registry) {
+            for handler in event_handlers.get(&resolved).into_iter().flatten() {
                 handlers
-                    .entry((handler.event, handler.priority))
+                    .entry((handler.event.clone(), handler.priority))
                     .or_default()
                     .insert(rule.full_path.clone());
             }
@@ -618,20 +730,19 @@ fn check_virtual_profile_requirements(view: &ModelView<'_>, out: &mut Vec<Config
     }
 }
 
-/// Convert the typed BIG-IP model spelling to the profile registry's canonical
-/// stack vocabulary. The model deliberately preserves the tmsh-ish
-/// `CLIENT_SSL` / `SERVER_SSL` names; the event/profile graph owns the compact
-/// `CLIENTSSL` / `SERVERSSL` names.
-fn registry_profile_name(profile: ProfileType) -> &'static str {
-    match profile {
-        ProfileType::ClientSsl => "CLIENTSSL",
-        ProfileType::ServerSsl => "SERVERSSL",
-        ProfileType::OneConnect => "ONECONNECT",
-        ProfileType::Websocket => "WS",
-        ProfileType::Persistence => "PERSIST",
-        ProfileType::Other => "OTHER",
-        _ => profile.py_name(),
-    }
+/// The handlers of every iRule in `view`.
+pub(crate) fn rule_event_handlers(view: &ModelView<'_>) -> EventHandlers {
+    let registry = crate::registry::irules_commands();
+    view.rules
+        .iter()
+        .filter_map(|(path, rule)| {
+            let context = OriginalIrulesSourceContext::capture(&rule.source, registry.facts())?;
+            Some((
+                path.to_owned(),
+                extract_original_irules_event_handlers(&rule.source, &context),
+            ))
+        })
+        .collect()
 }
 
 /// BIGIP6038: every attached iRule handler must be reachable through the
@@ -639,11 +750,11 @@ fn registry_profile_name(profile: ProfileType) -> &'static str {
 /// namespace heuristic without hardcoding an event or command family.
 pub(crate) fn check_virtual_event_profile_graph(
     view: &ModelView<'_>,
+    event_handlers: &EventHandlers,
     emit: &mut impl FnMut(&BigipVirtualServer, ConfigDiagnostic),
 ) {
-    let event_registry = tcl_registry::events::EventRegistry::build();
-    let profiles = tcl_registry::profiles::ProfileRegistry::build();
-    let command_registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let event_registry = crate::registry::events();
+    let profiles = crate::registry::profiles();
     let profile_kinds = ConfiguredProfiles::from_index(view);
     for (_path, vs) in view.virtual_servers.iter() {
         let active = profile_kinds.stack_for(vs);
@@ -702,7 +813,7 @@ pub(crate) fn check_virtual_event_profile_graph(
             let Some(rule) = view.rules.get(&resolved) else {
                 continue;
             };
-            for handler in extract_irules_event_handlers(&rule.source, command_registry) {
+            for handler in event_handlers.get(&resolved).into_iter().flatten() {
                 let Some(props) = event_registry.get_props(&handler.event) else {
                     // Unknown/dynamic event names are evidence limitations,
                     // not a profile false positive.
@@ -839,19 +950,13 @@ fn check_ip_data_group_records(view: &ModelView<'_>, out: &mut Vec<ConfigDiagnos
             continue;
         }
         for record in &dg.records {
-            let addr_text = if record.contains('/') {
-                record.split('/').next().unwrap_or("").trim()
-            } else {
-                record.trim()
-            };
-            if addr_text.is_empty() {
+            let record = record.trim();
+            if record.is_empty() {
                 continue;
             }
-            let addr_ok = addr_text.parse::<std::net::IpAddr>().is_ok();
-            // Fall back to a network form ("10.0.0.0/8"), parsed non-strictly
-            // (host bits need not be zero).
-            let net_ok = record.trim().parse::<ipnet::IpNet>().is_ok();
-            if !addr_ok && !net_ok {
+            if crate::value::IPAddress::try_parse(record).is_none()
+                && crate::value::Network::try_parse(record).is_none()
+            {
                 out.push(ConfigDiagnostic {
                     code: DiagCode::Bigip6011.as_str().to_owned(),
                     message: format!(
@@ -909,24 +1014,216 @@ fn reference_values(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn property_reference_values(property: &str, raw: &str) -> Vec<String> {
-    if property == "monitor"
-        && let Some(expression) = MonitorExpression::try_parse(raw)
-    {
-        return expression
-            .monitors
-            .into_iter()
-            .filter(|value| is_static_reference(value))
+/// Monitor paths referenced by a `monitor` expression: `default`/`none` →
+/// none;
+/// `min N of { … }` → the braced tokens; otherwise an `and`-chain of paths.
+fn monitor_paths(text: &str) -> Vec<String> {
+    let s = text.trim();
+    if s.is_empty() || s == "default" || s == "none" {
+        return Vec::new();
+    }
+    if let Some(rest) = s.strip_prefix("min ") {
+        let rest = rest.trim_start();
+        let Some(of_idx) = rest.find(" of ") else {
+            return Vec::new();
+        };
+        if rest[..of_idx].trim().parse::<i64>().is_err() {
+            return Vec::new();
+        }
+        let body = rest[of_idx + 4..].trim_start();
+        if !body.starts_with('{') || !body.trim_end().ends_with('}') {
+            return Vec::new();
+        }
+        let close = body.rfind('}').unwrap_or(body.len());
+        return body[1..close]
+            .split_whitespace()
+            .map(str::to_owned)
             .collect();
     }
-    reference_values(raw)
+    // `M1 and M2 and …` (or a single bare path). A non-`and` where a separator
+    // is expected is a parse failure → no references.
+    let mut monitors = Vec::new();
+    let mut expect_monitor = true;
+    for tok in s.split_whitespace() {
+        if expect_monitor {
+            monitors.push(tok.to_owned());
+            expect_monitor = false;
+        } else if tok == "and" {
+            expect_monitor = true;
+        } else {
+            return Vec::new();
+        }
+    }
+    monitors
+}
+
+fn property_reference_values(module: &str, property: &str, raw: &str) -> Vec<String> {
+    let references = match (module, property) {
+        ("ltm", "monitor") => {
+            MonitorExpression::try_parse(raw).map(|expression| expression.monitors)
+        }
+        ("gtm", "monitor") => {
+            let paths = monitor_paths(raw);
+            (!paths.is_empty()).then_some(paths)
+        }
+        _ => None,
+    };
+    references.map_or_else(
+        || reference_values(raw),
+        |names| {
+            names
+                .into_iter()
+                .filter(|value| is_static_reference(value))
+                .collect()
+        },
+    )
+}
+
+fn reference_candidates(
+    reference: &str,
+    owner: &str,
+    default_partition: &str,
+    kinds: &[&str],
+) -> Vec<String> {
+    let reference = clean_name(reference);
+    let mut paths = Vec::new();
+    for kind in kinds {
+        let reference = normalise_reference_for_kind(kind, reference.trim());
+        paths.extend(crate::object_names::owner_partition_reference_paths(
+            &reference,
+            owner,
+            default_partition,
+        ));
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+fn reference_supplied_by_property(
+    module: &str,
+    object_type: &str,
+    property: &str,
+    raw: &str,
+    value: &str,
+) -> bool {
+    match read_address_property(module, object_type, property, value) {
+        Some(ConfigurationAddress::Address(_)) => true,
+        Some(ConfigurationAddress::Destination(destination)) => {
+            matches!(destination.address, Address::Ip(_) | Address::Wildcard(_))
+        }
+        Some(ConfigurationAddress::Member(_)) => parse_keyed_block_entries(raw)
+            .into_iter()
+            .find(|(key, _)| key == value)
+            .is_some_and(|(_, body)| {
+                parse_properties_with_spans(&body)
+                    .into_iter()
+                    .any(|(property, field)| match property.as_str() {
+                        "address" => IPAddress::try_parse(&field.value).is_some(),
+                        "fqdn" => parse_properties_with_spans(field.value.trim_matches(['{', '}']))
+                            .into_iter()
+                            .any(|(name, field)| {
+                                // registry-axis-ok: irreducible — the name key in the member FQDN block; until never
+                                name == "name" && FQDN::try_parse(&field.value).is_some()
+                            }),
+                        _ => false,
+                    })
+            }),
+        _ => false,
+    }
+}
+
+fn check_measured_address_syntax(
+    object: &crate::model::BigipGenericObject,
+    field: &tcl_bigip_schema::BigipPropertySpec,
+    raw: &str,
+    out: &mut Vec<ConfigDiagnostic>,
+) -> bool {
+    use tcl_bigip_schema::AddressGrammar;
+
+    if object
+        .tmos_version
+        .is_none_or(|version| (version.major, version.minor) != (21, 1))
+    {
+        return true;
+    }
+    let mut valid = true;
+    let mut check = |field: &tcl_bigip_schema::BigipPropertySpec, path: &[&str], value: &str| {
+        let value = crate::parser::helpers::unquote(value);
+        // registry-axis-ok: irreducible — the literal sentinel admitted by BigipPropertySpec::allow_none; until never
+        if !field.address_validation.checks_syntax() || (field.allow_none && value == "none") {
+            return;
+        }
+        if crate::value::read_address_field(&object.module, &object.object_type, path, value)
+            .is_none()
+        {
+            valid = false;
+            out.push(ConfigDiagnostic {
+                code: DiagCode::Bigip6015.as_str().to_owned(),
+                message: format!(
+                    "{} '{}' has invalid address value '{}' in property '{}' for BIG-IP 21.1.",
+                    object.object_type,
+                    object.identifier,
+                    value,
+                    path.join(" ")
+                ),
+                severity: DiagSeverity::Warning,
+                subject: ConfigDiagnosticSubject::Object,
+                range: object_range(object.range),
+            });
+        }
+    };
+    if field.address_grammar == Some(AddressGrammar::MemberKey) {
+        for (key, _) in parse_keyed_block_entries(raw) {
+            check(field, &[field.name], &key);
+        }
+    } else if field.address_grammar.is_some() {
+        check(field, &[field.name], raw);
+    } else if field
+        .block
+        .iter()
+        .any(|child| child.address_validation.checks_syntax())
+    {
+        for (property, value) in parse_properties_with_spans(raw.trim_matches(['{', '}'])) {
+            if let Some(child) = field.block.iter().find(|child| child.name == property) {
+                check(child, &[field.name, child.name], &value.value);
+            }
+        }
+    }
+    valid
+}
+
+fn check_address_route_domain(
+    object: &crate::model::BigipGenericObject,
+    property: &str,
+    value: &str,
+    route_domains: &HashSet<u32>,
+    out: &mut Vec<ConfigDiagnostic>,
+) {
+    let value = crate::parser::helpers::unquote(value);
+    let Some(domain) = read_address_property(&object.module, &object.object_type, property, value)
+        .and_then(|value| value.route_domain())
+        .filter(|domain| *domain != 0 && !route_domains.contains(domain))
+    else {
+        return;
+    };
+    out.push(ConfigDiagnostic {
+        code: DiagCode::Bigip6013.as_str().to_owned(),
+        message: format!(
+            "{} '{}' uses route domain {domain} in property '{property}', but it could not be resolved in the supplied configuration.",
+            object.object_type, object.identifier
+        ),
+        severity: DiagSeverity::Warning,
+        subject: ConfigDiagnosticSubject::Object,
+        range: object_range(object.range),
+    });
 }
 
 /// BIGIP6013: validate every static registry-declared outbound edge that is
 /// not already owned by a specialised BIGIP6001–6012 check. This intentionally
 /// consumes `REFERENCE_EDGES` rather than a hand-maintained object-name table.
 fn check_registry_references(config: &BigipConfig, out: &mut Vec<ConfigDiagnostic>) {
-    let registry = tcl_registry::bigip::BigipRegistry::build();
+    let registry = tcl_bigip_schema::BigipRegistry::build();
     let objects: Vec<(&crate::model::BigipGenericObject, &'static str)> = config
         .generic_objects
         .iter()
@@ -937,8 +1234,35 @@ fn check_registry_references(config: &BigipConfig, out: &mut Vec<ConfigDiagnosti
         })
         .collect();
 
+    let route_domains = config
+        .objects
+        .iter()
+        .filter_map(|placed| {
+            let crate::model::ModelObject::NetRouteDomain(domain) = &placed.object else {
+                return None;
+            };
+            u32::try_from(domain.id).ok()
+        })
+        .collect::<HashSet<_>>();
+
     for (object, from_kind) in &objects {
         for (property, parsed) in parse_properties_with_spans(&object.body) {
+            if let Some(field) =
+                registry.property(&object.module, &object.object_type, &[&property])
+            {
+                if !check_measured_address_syntax(object, field, &parsed.value, out) {
+                    continue;
+                }
+                if field.address_validation.requires_route_domain() {
+                    check_address_route_domain(
+                        object,
+                        field.name,
+                        &parsed.value,
+                        &route_domains,
+                        out,
+                    );
+                }
+            }
             // BIGIP6003 and BIGIP6005 already own these two virtual-server
             // links. All other registry edges, including monitors, members,
             // profile attachments, policies and tenant-local objects, converge
@@ -946,12 +1270,25 @@ fn check_registry_references(config: &BigipConfig, out: &mut Vec<ConfigDiagnosti
             if *from_kind == "ltm_virtual" && matches!(property.as_str(), "rules" | "pool") {
                 continue;
             }
-            for edge in tcl_registry::bigip::reference_edges_from(from_kind)
+            for edge in tcl_bigip_schema::reference_edges_from(from_kind)
                 .filter(|edge| edge.section.is_none() && edge.property == property)
             {
-                for value in property_reference_values(&property, &parsed.value) {
-                    let candidates =
-                        reference_candidates(&value, &object.identifier, &config.default_partition);
+                for value in property_reference_values(&object.module, &property, &parsed.value) {
+                    if reference_supplied_by_property(
+                        &object.module,
+                        &object.object_type,
+                        &property,
+                        &parsed.value,
+                        &value,
+                    ) {
+                        continue;
+                    }
+                    let candidates = reference_candidates(
+                        &value,
+                        &object.identifier,
+                        &config.default_partition,
+                        edge.to_kinds,
+                    );
                     let resolved =
                         objects.iter().any(|(target, target_kind)| {
                             edge.to_kinds.contains(target_kind)
@@ -978,7 +1315,7 @@ fn check_registry_references(config: &BigipConfig, out: &mut Vec<ConfigDiagnosti
 }
 
 fn resolves_factory_reference(
-    registry: &tcl_registry::bigip::BigipRegistry,
+    registry: &tcl_bigip_schema::BigipRegistry,
     target_kinds: &[&str],
     candidates: &[String],
 ) -> bool {
@@ -1009,7 +1346,7 @@ fn factory_object_identity(module: &str, object_type: &str, name: &str) -> Strin
 /// the last one. The registry kind prevents two unrelated object families that
 /// happen to share a path from being conflated.
 fn check_duplicate_registry_objects(config: &BigipConfig, out: &mut Vec<ConfigDiagnostic>) {
-    let registry = tcl_registry::bigip::BigipRegistry::build();
+    let registry = tcl_bigip_schema::BigipRegistry::build();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for (_, object) in &config.generic_objects {
         let Some(kind) = registry.kind_for_header(&object.module, &object.object_type) else {
@@ -1072,10 +1409,9 @@ pub fn collect_profile_default_evidence(
     let view = ModelView::build(config);
     let mut evidence = Vec::new();
     for (_path, profile) in view.profiles.iter() {
-        let profile_type = registry_profile_name(profile.profile_type);
-        if profile_type == "OTHER" {
+        let Some(profile_type) = registry_profile_name(profile.profile_type) else {
             continue;
-        }
+        };
         let fields = profile.canon_fields();
         let Some(fields) = fields.as_object() else {
             continue;
@@ -1189,10 +1525,13 @@ pub(crate) fn check_rule_context(
 fn validate_bigip(config: &BigipConfig, source: Option<&str>) -> Vec<ConfigDiagnostic> {
     let documents = source.map(|text| RuleDocuments::new([(config, Some(("", text)))]));
     let view = ModelView::build(config);
+    let group_keys = crate::model::DataGroupKeys::from_configs([config]);
     let mut out: Vec<ConfigDiagnostic> = Vec::new();
+    let registry = crate::registry::irules_commands();
+    let mut event_handlers = BTreeMap::new();
 
     // Per-iRule checks.
-    for (_path, rule) in view.rules.iter() {
+    for (path, rule) in view.rules.iter() {
         let ranges = documents
             .as_ref()
             .and_then(|documents| documents.ranges(rule))
@@ -1200,14 +1539,32 @@ fn validate_bigip(config: &BigipConfig, source: Option<&str>) -> Vec<ConfigDiagn
         check_irule_data_groups(rule, &view, &ranges, &mut out);
         check_irule_pools(rule, &view, &ranges, &mut out);
         check_irule_snatpools(rule, &view, &ranges, &mut out);
+        if let Some(context) = OriginalIrulesSourceContext::capture(&rule.source, registry.facts())
+        {
+            check_irule_ip_group_items(rule, &view, &context, &ranges, &mut out);
+            check_signed_data_group_items(
+                rule,
+                &group_keys,
+                view.default_partition,
+                &context,
+                &ranges,
+                &mut out,
+            );
+            event_handlers.insert(
+                path.to_owned(),
+                extract_original_irules_event_handlers(&rule.source, &context),
+            );
+        }
     }
 
     // Virtual-server reference checks.
     check_virtual_rules(&view, &mut out);
-    check_virtual_rule_priority_conflicts(&view, &mut out);
+    check_virtual_rule_priority_conflicts(&view, &event_handlers, &mut out);
     check_virtual_pools(&view, &mut out);
     check_virtual_profile_requirements(&view, &mut out);
-    check_virtual_event_profile_graph(&view, &mut |_, finding| out.push(finding));
+    check_virtual_event_profile_graph(&view, &event_handlers, &mut |_, finding| {
+        out.push(finding);
+    });
     if let Some(documents) = documents {
         check_rule_context(&view, &documents, &mut |_, finding| out.push(finding));
     }
@@ -1254,6 +1611,7 @@ mod tests {
             ),
             (DiagCode::Bigip6013, "reference could not be resolved"),
             (DiagCode::Bigip6014, "duplicates another object"),
+            (DiagCode::Bigip6015, "literal address is invalid"),
             (DiagCode::Bigip6038, "event requires a profile"),
             (DiagCode::Bigip6039, "incompatible profile types"),
             (DiagCode::Bigip6040, "follow response commitment"),
@@ -1603,11 +1961,11 @@ mod tests {
     #[test]
     fn monitor_reference_extraction_ignores_expression_grammar() {
         assert_eq!(
-            property_reference_values("monitor", "/Common/http and /Common/tcp"),
+            property_reference_values("ltm", "monitor", "/Common/http and /Common/tcp"),
             ["/Common/http", "/Common/tcp"]
         );
         assert_eq!(
-            property_reference_values("monitor", "min 1 of { /Common/http /Common/tcp }"),
+            property_reference_values("ltm", "monitor", "min 1 of { /Common/http /Common/tcp }"),
             ["/Common/http", "/Common/tcp"]
         );
     }
@@ -1644,6 +2002,7 @@ ltm pool /Common/quorum {
             "BIGIP6012",
             "BIGIP6013",
             "BIGIP6014",
+            "BIGIP6015",
             "BIGIP6038",
             "BIGIP6039",
             "BIGIP6040",

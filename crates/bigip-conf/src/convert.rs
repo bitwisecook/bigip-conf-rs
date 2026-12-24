@@ -12,13 +12,13 @@
 //! The declaration is built as an insertion-ordered [`Json`] tree and rendered
 //! with [`crate::jsonfmt::json_string`] for byte-exact 2-space-indented JSON.
 
-use std::net::IpAddr;
-use std::str::FromStr;
+use std::collections::HashSet;
 
 use crate::jsonfmt::json_string;
 use crate::model::{ModelObject, ProfileType};
 use crate::parser::BigipConfig;
 use crate::value::bigip_list::ListItemValue;
+use crate::value::{MonitorExpression, MonitorMode};
 
 /// A minimal insertion-ordered JSON value. Object keys preserve insertion
 /// order.
@@ -103,6 +103,8 @@ pub struct AS3ConversionReport {
     pub mapped: usize,
     /// `kind:full-path` tags for every object with no AS3 mapping.
     pub unmapped: Vec<String>,
+    /// Pool or member settings omitted because their semantics could not be preserved.
+    pub warnings: Vec<String>,
 }
 
 fn short_name(full_path: &str) -> &str {
@@ -113,54 +115,17 @@ fn short_name(full_path: &str) -> &str {
     }
 }
 
-/// Parse `/Common/ADDR[:.]PORT` -> `(addr, port)`.
-///
-/// BIG-IP separates address and port with `:` for IPv4 and `.` for IPv6. The
-/// port half may be a decimal port or a service name. The IPv6 form is checked
-/// first and only accepted when the prefix parses as an IPv6 address.
-fn split_destination(dest: &str) -> (String, Option<i64>) {
-    if dest.is_empty() {
-        return (String::new(), None);
-    }
-    let base = dest.rsplit_once('/').map_or(dest, |(_, b)| b);
-    if base.contains('.') {
-        let (host, port) = base.rsplit_once('.').unwrap_or((base, ""));
-        if let Some(resolved) = resolve_port(port)
-            && !host.is_empty()
-            && matches!(IpAddr::from_str(host), Ok(IpAddr::V6(_)))
-        {
-            return (host.to_owned(), Some(resolved));
-        }
-    }
-    if base.contains(':') {
-        let (host, port) = base.rsplit_once(':').unwrap_or((base, ""));
-        if let Some(resolved) = resolve_port(port)
-            && !host.is_empty()
-        {
-            return (host.to_owned(), Some(resolved));
-        }
-    }
-    (base.to_owned(), None)
-}
-
-/// Resolve a port token to an integer (decimal string or BIG-IP service name).
-fn resolve_port(value: &str) -> Option<i64> {
-    if value.is_empty() {
-        return None;
-    }
-    if value.bytes().all(|b| b.is_ascii_digit()) {
-        let num: i64 = value.parse().ok()?;
-        return (0..=65535).contains(&num).then_some(num);
-    }
-    crate::model::port_names::name_to_port(&value.to_ascii_lowercase())
-}
-
 /// Look up a typed object by table and full-path.
 fn find<'a>(cfg: &'a BigipConfig, table: &str, full_path: &str) -> Option<&'a ModelObject> {
-    cfg.objects
-        .iter()
-        .find(|p| p.table_name == table && p.full_path == full_path)
-        .map(|p| &p.object)
+    crate::object_names::object_name_candidates(
+        full_path,
+        cfg.objects
+            .iter()
+            .filter(|placed| placed.table_name == table)
+            .map(|placed| (placed.full_path.as_str(), &placed.object)),
+        crate::object_names::ObjectNamePolicy::Exact,
+    )
+    .first_in_order()
 }
 
 /// Iterate the full-paths of a typed table in source order.
@@ -173,35 +138,15 @@ fn table_paths<'a>(cfg: &'a BigipConfig, table: &str) -> impl Iterator<Item = &'
 
 /// `resolve_name`: resolve a possibly-short name to a full path within `table`.
 fn resolve_name(cfg: &BigipConfig, name: &str, table: &str) -> Option<String> {
-    if find(cfg, table, name).is_some() {
-        return Some(name.to_owned());
-    }
-    if !name.starts_with('/') {
-        let partition = {
-            let p = if cfg.default_partition.is_empty() {
-                "Common"
-            } else {
-                cfg.default_partition.as_str()
-            };
-            p.trim_matches('/').to_owned()
-        };
-        if !partition.is_empty() {
-            let candidate = format!("/{partition}/{name}");
-            if find(cfg, table, &candidate).is_some() {
-                return Some(candidate);
-            }
-        }
-        if partition != "Common" {
-            let candidate = format!("/Common/{name}");
-            if find(cfg, table, &candidate).is_some() {
-                return Some(candidate);
-            }
-        }
-    }
-    let suffix = format!("/{name}");
-    table_paths(cfg, table)
-        .find(|key| key.ends_with(&suffix))
-        .map(ToOwned::to_owned)
+    crate::object_names::object_name_candidates(
+        name,
+        table_paths(cfg, table).map(|path| (path, path)),
+        crate::object_names::ObjectNamePolicy::Configuration {
+            default_partition: &cfg.default_partition,
+        },
+    )
+    .first_in_order()
+    .map(ToOwned::to_owned)
 }
 
 /// `profile_types_for_virtual`: the set of profile types attached to `vs`.
@@ -241,7 +186,71 @@ fn classify_virtual_class(
     "Service_L4"
 }
 
-fn convert_pool(pool: &crate::model::BigipPool) -> Json {
+fn monitor_fields(
+    monitor_paths: &HashSet<&str>,
+    default_partition: &str,
+    owner: &str,
+    raw: &str,
+    member: bool,
+) -> Result<Vec<(String, Json)>, &'static str> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let expression = MonitorExpression::try_parse(raw).ok_or("invalid monitor expression")?;
+    let threshold = match expression.mode {
+        MonitorMode::Default => return Ok(Vec::new()),
+        MonitorMode::None if member => {
+            return Err("member `monitor none` cannot be preserved");
+        }
+        MonitorMode::None | MonitorMode::Single => None,
+        MonitorMode::All if !member => Some(Json::Str("all".to_owned())),
+        MonitorMode::All => Some(Json::Int(
+            i64::try_from(expression.len()).unwrap_or(i64::MAX),
+        )),
+        MonitorMode::MinOf => expression.minimum.map(Json::Int),
+    };
+    if member && matches!(threshold, Some(Json::Int(n)) if n > 63) {
+        return Err("AS3 member minimumMonitors is limited to 63");
+    }
+
+    let monitors = expression
+        .references()
+        .iter()
+        .map(|name| {
+            let candidates = crate::object_names::owner_partition_reference_paths(
+                name,
+                owner,
+                default_partition,
+            );
+            let (key, reference) = if let Some(path) = candidates
+                .iter()
+                .find(|path| monitor_paths.contains(path.as_str()))
+            {
+                ("use", short_name(path))
+            } else if name.starts_with('/') {
+                ("bigip", name.as_str())
+            } else {
+                return Err("monitor path could not be resolved");
+            };
+            Ok(Json::Object(vec![(
+                key.to_owned(),
+                Json::Str(reference.to_owned()),
+            )]))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut fields = vec![("monitors".to_owned(), Json::Array(monitors))];
+    if let Some(threshold) = threshold {
+        fields.push(("minimumMonitors".to_owned(), threshold));
+    }
+    Ok(fields)
+}
+
+fn convert_pool(
+    monitor_paths: &HashSet<&str>,
+    default_partition: &str,
+    pool: &crate::model::BigipPool,
+    warnings: &mut Vec<String>,
+) -> Json {
     let mut members = Vec::new();
     for item in &pool.members.items {
         let ListItemValue::PoolMember(member) = &item.value else {
@@ -249,24 +258,35 @@ fn convert_pool(pool: &crate::model::BigipPool) -> Json {
         };
         let addr_text = member.address.as_ref().map_or_default(ToString::to_string);
         let addr = if addr_text.is_empty() {
-            split_destination(&member.name).0
+            let node = crate::value::MemberKey::try_parse(&member.name)
+                .map_or(member.name.as_str(), |key| key.node);
+            short_name(node).to_owned()
         } else {
             addr_text
-        };
-        let port = if member.port != 0 {
-            member.port
-        } else {
-            split_destination(&member.name).1.unwrap_or(0)
         };
         let server_addresses = if addr.is_empty() {
             Json::Array(vec![])
         } else {
             Json::Array(vec![Json::Str(addr)])
         };
-        members.push(Json::Object(vec![
-            ("servicePort".to_owned(), Json::Int(port)),
+        let mut fields = vec![
+            ("servicePort".to_owned(), Json::Int(member.port)),
             ("serverAddresses".to_owned(), server_addresses),
-        ]));
+        ];
+        match monitor_fields(
+            monitor_paths,
+            default_partition,
+            &pool.full_path,
+            &member.monitor,
+            true,
+        ) {
+            Ok(monitor) => fields.extend(monitor),
+            Err(reason) => warnings.push(format!(
+                "pool {} member {} monitor {:?}: {reason}",
+                pool.full_path, member.name, member.monitor
+            )),
+        }
+        members.push(Json::Object(fields));
     }
     let mut out = vec![
         ("class".to_owned(), Json::Str("Pool".to_owned())),
@@ -278,39 +298,42 @@ fn convert_pool(pool: &crate::model::BigipPool) -> Json {
             Json::Str(pool.load_balancing_mode.clone()),
         ));
     }
-    if !pool.monitor.is_empty() {
-        let first = pool.monitor.split(' ').next().unwrap_or("");
-        let monitor_name = short_name(first);
-        if !monitor_name.is_empty() {
-            out.push((
-                "monitors".to_owned(),
-                Json::Array(vec![Json::Object(vec![(
-                    "use".to_owned(),
-                    Json::Str(monitor_name.to_owned()),
-                )])]),
-            ));
-        }
+    match monitor_fields(
+        monitor_paths,
+        default_partition,
+        &pool.full_path,
+        &pool.monitor,
+        false,
+    ) {
+        Ok(monitor) => out.extend(monitor),
+        Err(reason) => warnings.push(format!(
+            "pool {} monitor {:?}: {reason}",
+            pool.full_path, pool.monitor
+        )),
     }
     Json::Object(out)
 }
 
 fn convert_virtual(cfg: &BigipConfig, vs: &crate::model::BigipVirtualServer) -> Json {
-    let dest_text = vs.destination.as_ref().map_or_default(ToString::to_string);
-    let (addr, port) = split_destination(&dest_text);
-    let virtual_addresses = if addr.is_empty() {
-        Json::Array(vec![])
-    } else {
-        Json::Array(vec![Json::Str(addr)])
-    };
+    let dest = vs.destination.as_ref();
+    let virtual_addresses = cfg
+        .virtual_destination_address(vs)
+        .map_or_else(Vec::new, |address| vec![Json::Str(address.to_string())]);
     let mut out = vec![
         (
             "class".to_owned(),
             Json::Str(classify_virtual_class(cfg, vs).to_owned()),
         ),
-        ("virtualAddresses".to_owned(), virtual_addresses),
+        (
+            "virtualAddresses".to_owned(),
+            Json::Array(virtual_addresses),
+        ),
     ];
-    if let Some(port) = port {
-        out.push(("virtualPort".to_owned(), Json::Int(port)));
+    if let Some(destination) = dest.filter(|destination| !destination.port.spelling.is_empty()) {
+        out.push((
+            "virtualPort".to_owned(),
+            Json::Int(i64::from(destination.port.port)),
+        ));
     }
     if !vs.pool.is_empty() {
         let resolved = resolve_name(cfg, &vs.pool, "pools").unwrap_or_else(|| vs.pool.clone());
@@ -391,13 +414,18 @@ pub fn scf_to_as3(cfg: &BigipConfig, tenant: &str, application: &str) -> AS3Conv
     ];
     let mut mapped = 0usize;
     let mut unmapped: Vec<String> = Vec::new();
+    let mut warnings = Vec::new();
+    let monitor_paths = table_paths(cfg, "monitors").collect();
 
     for placed in &cfg.objects {
         if placed.table_name != "pools" {
             continue;
         }
         if let ModelObject::Pool(p) = &placed.object {
-            app.push((short_name(&placed.full_path).to_owned(), convert_pool(p)));
+            app.push((
+                short_name(&placed.full_path).to_owned(),
+                convert_pool(&monitor_paths, &cfg.default_partition, p, &mut warnings),
+            ));
             mapped += 1;
         }
     }
@@ -478,6 +506,7 @@ pub fn scf_to_as3(cfg: &BigipConfig, tenant: &str, application: &str) -> AS3Conv
         declaration,
         mapped,
         unmapped,
+        warnings,
     }
 }
 
@@ -486,30 +515,146 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_destination_ipv4_named_and_numeric() {
-        assert_eq!(
-            split_destination("/Common/10.5.5.5:443"),
-            ("10.5.5.5".to_owned(), Some(443))
+    fn as3_preserves_compound_monitors_and_reports_loss() {
+        let config = crate::parser::parse_bigip_conf(
+            r#"
+ltm monitor https /Tenant/custom { }
+ltm pool /Tenant/web {
+    monitor "/Common/http" and custom
+    members {
+        /Tenant/192.0.2.1:80 {
+            monitor min 1 of {
+                /Common/http
+                custom
+            }
+        }
+        /Tenant/192.0.2.2:80 { monitor none }
+    }
+}
+ltm pool /Tenant/quorum { monitor "min 1 of { /Common/http /Tenant/custom }" }
+ltm pool /Tenant/invalid { monitor /Common/http and }
+"#,
+            "Common",
         );
-        // BIG-IP service-name ports resolve via the mcpd name table.
-        assert_eq!(
-            split_destination("/Common/10.5.5.5:https"),
-            ("10.5.5.5".to_owned(), Some(443))
+        let report = scf_to_as3(&config, "tenant", "app");
+        let declaration: serde_json::Value =
+            serde_json::from_str(&report.declaration.dumps_indent2()).unwrap();
+        let app = &declaration["declaration"]["tenant"]["app"];
+        let monitors = serde_json::json!([{"bigip": "/Common/http"}, {"use": "custom"}]);
+        assert_eq!(app["web"]["monitors"], monitors);
+        assert_eq!(app["web"]["minimumMonitors"], "all");
+        assert_eq!(app["web"]["members"][0]["monitors"], monitors);
+        assert_eq!(app["web"]["members"][0]["minimumMonitors"], 1);
+        assert_eq!(app["quorum"]["monitors"], monitors);
+        assert_eq!(app["quorum"]["minimumMonitors"], 1);
+        assert!(app["invalid"]["monitors"].is_null());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("/Tenant/invalid"))
         );
-        // No port half → address only.
-        assert_eq!(
-            split_destination("/Common/10.5.5.5"),
-            ("10.5.5.5".to_owned(), None)
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("/Tenant/192.0.2.2:80"))
         );
     }
 
     #[test]
-    fn split_destination_ipv6_dot_port() {
-        // IPv6 uses `.` to separate the port; the prefix must parse as IPv6.
-        assert_eq!(
-            split_destination("/Common/2001:db8::1.443"),
-            ("2001:db8::1".to_owned(), Some(443))
+    fn as3_does_not_weaken_a_member_threshold_above_its_limit() {
+        let monitors = ["/Common/http"; 64].join(" ");
+        let source = format!(
+            "ltm pool /Common/web {{ members {{ /Common/192.0.2.1:80 {{ monitor min 64 of {{ {monitors} }} }} }} }}"
         );
+        let config = crate::parser::parse_bigip_conf(&source, "Common");
+        let report = scf_to_as3(&config, "tenant", "app");
+        let declaration: serde_json::Value =
+            serde_json::from_str(&report.declaration.dumps_indent2()).unwrap();
+        let member = &declaration["declaration"]["tenant"]["app"]["web"]["members"][0];
+        assert_eq!(member["servicePort"], 80);
+        assert!(member["monitors"].is_null());
+        assert!(member["minimumMonitors"].is_null());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("minimumMonitors is limited to 63"));
+    }
+
+    #[test]
+    fn pool_member_ports_survive_scf_parsing_and_as3_conversion() {
+        let probe = include_str!("../tests/fixtures/address_grammar.conf");
+        let device = include_str!("../tests/fixtures/device_01.conf");
+        let probe_ports: &[(&str, &[i64])] = &[
+            ("p_v4", &[80, 80]),
+            ("p_v6", &[80, 443]),
+            ("p_fqdn", &[443]),
+            ("p_rel", &[80]),
+            ("p_http", &[80]),
+            ("app_pool", &[8080]),
+        ];
+        let device_ports: &[(&str, &[i64])] = &[
+            ("app1_t80_pool", &[80, 80]),
+            ("app2_t80_pool", &[80, 80]),
+            ("app3_t8443_pool", &[8443, 8443]),
+            ("manyOptions_pool", &[80, 443, 8443, 8443, 443]),
+            ("app4_pool", &[443]),
+            ("css_pool", &[]),
+            ("jpg.pool", &[]),
+            ("js.io_t80_pool", &[]),
+            ("bigiq.benlab.io_t443_pool", &[443]),
+        ];
+        for (source, expected) in [(probe, probe_ports), (device, device_ports)] {
+            let config = crate::parser::parse_bigip_conf(source, "Common");
+            let report = scf_to_as3(&config, "tenant", "app");
+            let declaration: serde_json::Value =
+                serde_json::from_str(&report.declaration.dumps_indent2()).unwrap();
+            let app = &declaration["declaration"]["tenant"]["app"];
+            let pools = config.objects.iter().filter_map(|placed| {
+                if let ModelObject::Pool(pool) = &placed.object {
+                    Some((short_name(&placed.full_path), pool))
+                } else {
+                    None
+                }
+            });
+            assert_eq!(pools.clone().count(), expected.len());
+            for (name, pool) in pools {
+                let (_, expected_ports) = expected.iter().find(|entry| entry.0 == name).unwrap();
+                let parsed: Vec<i64> = pool
+                    .members
+                    .items
+                    .iter()
+                    .map(|item| match &item.value {
+                        ListItemValue::PoolMember(member) => member.port,
+                        other => panic!("unexpected member value: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(&parsed, expected_ports, "{name}");
+                let converted: Vec<i64> = app[name]["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|member| member["servicePort"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(&converted, expected_ports, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn as3_virtual_uses_the_configured_ipv6_address_and_named_service() {
+        let config = crate::parser::parse_bigip_conf(
+            "ltm virtual /Common/v6 { destination /Common/2001:db8::53%2.http }",
+            "Common",
+        );
+        let report = scf_to_as3(&config, "tenant", "app");
+        let value: serde_json::Value =
+            serde_json::from_str(&report.declaration.dumps_indent2()).unwrap();
+        let virtual_server = &value["declaration"]["tenant"]["app"]["v6"];
+        assert_eq!(
+            virtual_server["virtualAddresses"],
+            serde_json::json!(["2001:db8::53%2"])
+        );
+        assert_eq!(virtual_server["virtualPort"], 80);
     }
 
     #[test]
@@ -523,15 +668,5 @@ mod tests {
             v.dumps_indent2(),
             "{\n  \"class\": \"Pool\",\n  \"members\": [],\n  \"port\": 80\n}"
         );
-    }
-
-    #[test]
-    fn resolve_port_bounds() {
-        assert_eq!(resolve_port("0"), Some(0));
-        assert_eq!(resolve_port("65535"), Some(65535));
-        assert_eq!(resolve_port("65536"), None);
-        assert_eq!(resolve_port(""), None);
-        assert_eq!(resolve_port("https"), Some(443));
-        assert_eq!(resolve_port("not-a-port"), None);
     }
 }

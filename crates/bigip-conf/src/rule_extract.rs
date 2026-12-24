@@ -137,7 +137,7 @@ fn irules_body_end(source: &str, opening_brace: usize, outer_end: usize) -> (usi
     // iRules brace grammar is the fixed structural rule TMM uses to find a
     // stanza's close brace, never a document's resolved dialect.
     let irules_braces =
-        LexerConfig::from_grammar(tcl_registry::model::resolve_environment("f5-irules").grammar());
+        LexerConfig::from_grammar(crate::registry::environment("f5-irules").grammar());
     let Ok(tokens) = Lexer::with_config(tail, irules_braces).tokenise_all() else {
         return (outer_end.saturating_sub(1), outer_end);
     };
