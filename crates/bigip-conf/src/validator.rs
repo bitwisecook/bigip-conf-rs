@@ -30,6 +30,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use tcl_core_types::DiagCode;
 use tcl_irules::extract_irules_event_handlers;
+use tcl_irules::object_ref_spans;
 use tcl_lexer::LineIndex;
 use tcl_registry::base_objects::base_object_identities;
 use tcl_registry::profile_defaults::{BigipVersion, profile_field_defaults};
@@ -398,6 +399,17 @@ fn check_irule_data_groups(
     }
 }
 
+/// Whether the code of a rule really names an object at an offset. The patterns
+/// above also match the words of a comment.
+fn names_object_at(rule: &crate::model::BigipRule) -> impl Fn(usize) -> bool {
+    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let starts: HashSet<usize> = object_ref_spans(&rule.source, registry)
+        .iter()
+        .map(|span| span.start() as usize)
+        .collect();
+    move |offset| starts.contains(&offset)
+}
+
 /// BIGIP6002: iRule references a pool not found in config.
 fn check_irule_pools(
     rule: &crate::model::BigipRule,
@@ -408,6 +420,7 @@ fn check_irule_pools(
     if rule.source.is_empty() {
         return;
     }
+    let named = names_object_at(rule);
     for caps in POOL_CMD_RE.captures_iter(&rule.source) {
         let Some(m) = caps.get(1) else { continue };
         let pool_name = clean_name(m.as_str());
@@ -415,7 +428,9 @@ fn check_irule_pools(
         if pool_name == "member" || pool_name.starts_with('$') || pool_name.starts_with('[') {
             continue;
         }
-        if resolve_name(pool_name, &view.pools, view.default_partition).is_none() {
+        if named(m.start())
+            && resolve_name(pool_name, &view.pools, view.default_partition).is_none()
+        {
             out.push(ConfigDiagnostic {
                 code: DiagCode::Bigip6002.as_str().to_owned(),
                 message: format!("Pool '{pool_name}' not found in BIG-IP configuration."),
@@ -437,13 +452,16 @@ fn check_irule_snatpools(
     if rule.source.is_empty() {
         return;
     }
+    let named = names_object_at(rule);
     for caps in SNATPOOL_CMD_RE.captures_iter(&rule.source) {
         let Some(m) = caps.get(1) else { continue };
         let sp_name = clean_name(m.as_str());
         if sp_name.starts_with('$') || sp_name.starts_with('[') {
             continue;
         }
-        if resolve_name(sp_name, &view.snat_pools, view.default_partition).is_none() {
+        if named(m.start())
+            && resolve_name(sp_name, &view.snat_pools, view.default_partition).is_none()
+        {
             out.push(ConfigDiagnostic {
                 code: DiagCode::Bigip6007.as_str().to_owned(),
                 message: format!("SNAT pool '{sp_name}' not found in BIG-IP configuration."),
@@ -1346,6 +1364,25 @@ mod tests {
         let src =
             "ltm rule /Common/r {\n  when HTTP_REQUEST {\n    pool /Common/no_such_pool\n  }\n}\n";
         assert!(has(src, "BIGIP6002"));
+    }
+
+    #[test]
+    fn a_word_after_pool_in_a_comment_is_no_pool() {
+        for comment in [
+            "# select the pool",
+            "# the snatpool",
+            "set a 1 ; # pool of old",
+        ] {
+            let src = format!(
+                "ltm rule /Common/r {{\n  {comment}\n  when HTTP_REQUEST {{\n    log local0. x\n  }}\n}}\n"
+            );
+            assert!(!has(&src, "BIGIP6002") && !has(&src, "BIGIP6007"), "{src}");
+        }
+        for command in ["snatpool gone", "if { 1 } { snatpool /Common/gone }"] {
+            let src =
+                format!("ltm rule /Common/r {{\nwhen CLIENT_ACCEPTED {{\n{command}\n}}\n}}\n");
+            assert!(has(&src, "BIGIP6007"), "{src}");
+        }
     }
 
     #[test]
