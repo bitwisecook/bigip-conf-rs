@@ -54,42 +54,42 @@ fn link_steps(reached: &Reached<'_>) -> usize {
 
 /// One stanza, with its place in the text it was read from.
 #[derive(Debug, Clone)]
-pub(crate) struct Stanza<'v> {
+pub struct Stanza<'v> {
     /// The object.
-    pub(crate) object: Object<'v>,
+    pub object: Object<'v>,
     /// `{file}:{line}:{column}:{kind}:{name}`.
-    pub(crate) id: String,
+    pub id: String,
     /// The file it was read from, or empty.
-    pub(crate) file: String,
+    pub file: String,
     /// The module word, such as `ltm`.
-    pub(crate) module: String,
+    pub module: String,
     /// The object type, such as `monitor http`.
-    pub(crate) object_type: String,
+    pub object_type: String,
     /// The full name, or empty for an object without one.
-    pub(crate) name: String,
+    pub name: String,
     /// The kind of the registry.
-    pub(crate) kind: Option<&'static str>,
+    pub kind: Option<&'static str>,
     /// The header, without the opening brace.
-    pub(crate) header: String,
+    pub header: String,
     /// The text between the outer braces.
-    pub(crate) body: String,
+    pub body: String,
     /// From the first byte of the header to the closing brace.
-    pub(crate) range: Range,
+    pub range: Range,
 }
 
 /// One link between two stanzas.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Edge {
+pub struct Edge {
     /// The id of the stanza that uses the target.
-    pub(crate) source: String,
+    pub source: String,
     /// The id of the stanza it uses.
-    pub(crate) target: String,
+    pub target: String,
     /// The field of the link. A link of a part has the path from the owner,
     /// such as `members.node`; a command in iRules code is `irule:<command>`.
-    pub(crate) field: String,
+    pub field: String,
     /// The registry kind of the target, or its kind if the registry does not
     /// know it.
-    pub(crate) target_kind: String,
+    pub target_kind: String,
 }
 
 struct SourceFile<'a> {
@@ -99,7 +99,7 @@ struct SourceFile<'a> {
 }
 
 /// A view and the text of each file it was read from.
-pub(crate) struct Sources<'a> {
+pub struct Sources<'a> {
     view: &'a View,
     files: Vec<SourceFile<'a>>,
     ids: HashMap<NodeId, String>,
@@ -107,7 +107,8 @@ pub(crate) struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     /// `files` are the `(file, text)` pairs that the view was read from.
-    pub(crate) fn new(view: &'a View, files: &[(&'a str, &'a str)]) -> Self {
+    #[must_use]
+    pub fn new(view: &'a View, files: &[(&'a str, &'a str)]) -> Self {
         let files = files
             .iter()
             .map(|(name, text)| SourceFile {
@@ -131,12 +132,14 @@ impl<'a> Sources<'a> {
     }
 
     /// The view.
-    pub(crate) fn view(&self) -> &'a View {
+    #[must_use]
+    pub fn view(&self) -> &'a View {
         self.view
     }
 
     /// The file names, sorted.
-    pub(crate) fn file_names(&self) -> Vec<String> {
+    #[must_use]
+    pub fn file_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.files.iter().map(|f| f.name.to_owned()).collect();
         names.sort();
         names
@@ -152,7 +155,8 @@ impl<'a> Sources<'a> {
     }
 
     /// Every stanza, in the order of the files and then of the text.
-    pub(crate) fn stanzas(&self) -> Vec<Stanza<'a>> {
+    #[must_use]
+    pub fn stanzas(&self) -> Vec<Stanza<'a>> {
         let mut tops: Vec<Object<'a>> = self
             .view
             .objects()
@@ -171,12 +175,14 @@ impl<'a> Sources<'a> {
     }
 
     /// The id of the stanza of an object.
-    pub(crate) fn id(&self, object: Object<'_>) -> &str {
+    #[must_use]
+    pub fn id(&self, object: Object<'_>) -> &str {
         self.ids.get(&top(object).id()).map_or("", String::as_str)
     }
 
     /// The stanza of an object that is not part of another.
-    pub(crate) fn stanza(&self, object: Object<'a>) -> Stanza<'a> {
+    #[must_use]
+    pub fn stanza(&self, object: Object<'a>) -> Stanza<'a> {
         let kind = object.kind();
         let (module, object_type) = split_kind(kind);
         let name = object.name().unwrap_or_default().to_owned();
@@ -216,7 +222,8 @@ impl<'a> Sources<'a> {
 
     /// Every link of a stanza and its parts to another stanza, in the order of
     /// the source.
-    pub(crate) fn edges(&self, stanza: Object<'_>) -> Vec<Edge> {
+    #[must_use]
+    pub fn edges(&self, stanza: Object<'_>) -> Vec<Edge> {
         let mut edges = vec![];
         let mut stack = vec![(stanza, String::new())];
         while let Some((object, prefix)) = stack.pop() {
