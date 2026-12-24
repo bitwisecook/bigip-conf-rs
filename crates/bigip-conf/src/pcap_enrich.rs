@@ -144,9 +144,14 @@ impl IpNetwork {
     }
 }
 
+/// The address without its route domain, which a capture does not show.
+fn without_route_domain(address: &str) -> &str {
+    address.split_once('%').map_or(address, |(ip, _)| ip)
+}
+
 /// Canonicalise an address to its standard compressed text form.
 fn canonical_ip(address: &str) -> Option<(IpAddr, String)> {
-    let ip: IpAddr = address.parse().ok()?;
+    let ip: IpAddr = without_route_domain(address).parse().ok()?;
     Some((ip, ip.to_string()))
 }
 
@@ -276,7 +281,7 @@ pub fn label(purpose: &str, parts: &[&str]) -> String {
     pieces.join("-")
 }
 
-/// Extract the address portion of a `[/Common/]ADDR[:port]` destination.
+/// Extract the address portion of a `[/Common/]ADDR[%RD][:port]` destination.
 #[must_use]
 pub fn split_destination(dest: &str) -> String {
     if dest.is_empty() {
@@ -286,15 +291,16 @@ pub fn split_destination(dest: &str) -> String {
     for sep in [':', '.'] {
         // BIG-IP uses `.port` for IPv6 destinations, `:port` for IPv4.
         if let Some(idx) = base.rfind(sep) {
-            let host = &base[..idx];
+            let host = without_route_domain(&base[..idx]);
             let port = &base[idx + sep.len_utf8()..];
             if !host.is_empty() && resolve_port(port).is_some() && host.parse::<IpAddr>().is_ok() {
                 return host.to_owned();
             }
         }
     }
-    if base.parse::<IpAddr>().is_ok() {
-        base.to_owned()
+    let address = without_route_domain(base);
+    if address.parse::<IpAddr>().is_ok() {
+        address.to_owned()
     } else {
         String::new()
     }
@@ -485,7 +491,7 @@ pub(crate) fn extract_self_ips(source: &str) -> Vec<SelfIp> {
             Some((a, c)) => (a, c),
             None => (raw, ""),
         };
-        let addr_no_rd = addr_part.split_once('%').map_or(addr_part, |(a, _)| a);
+        let addr_no_rd = without_route_domain(addr_part);
         if addr_no_rd.parse::<IpAddr>().is_err() {
             continue;
         }
@@ -1035,6 +1041,30 @@ mod tests {
         assert_eq!(split_destination("/Common/2001:db8::1.443"), "2001:db8::1");
         assert_eq!(split_destination("10.0.0.5"), "10.0.0.5");
         assert_eq!(split_destination("not-an-ip:80"), "");
+    }
+
+    #[test]
+    fn an_address_with_a_route_domain_has_its_names() {
+        assert_eq!(split_destination("/Shop/10.2.0.10%5:443"), "10.2.0.10");
+        assert_eq!(split_destination("/Shop/10.2.0.10%5"), "10.2.0.10");
+        assert_eq!(
+            split_destination("/Shop/2001:db8::20%5.443"),
+            "2001:db8::20"
+        );
+        let source = "\
+ltm node /Shop/web { address 10.3.0.1%5 }
+ltm pool /Shop/blue { members { /Shop/web:80 { address 10.3.0.1%5 } } }
+ltm virtual /Shop/v4 { destination /Shop/10.2.0.10%5:443 }
+ltm virtual /Shop/v6 { destination /Shop/2001:db8::20%5.443 }
+";
+        let config = parse_bigip_conf(source, "Common");
+        let index = build_name_index(&config, None);
+        assert_eq!(index.lookup("10.2.0.10"), ["vs-shop-v4"]);
+        assert_eq!(index.lookup("2001:db8::20"), ["vs-shop-v6"]);
+        assert_eq!(
+            index.lookup("10.3.0.1"),
+            ["pool-shop-web-80", "node-shop-web"]
+        );
     }
 
     #[test]
