@@ -238,6 +238,43 @@ pub fn hide_in_block(kind: &str, block: &str) -> String {
     hide_private_keys(&out).0
 }
 
+/// Whether [`hide_in_block`] hides the value of this setting.
+#[must_use]
+pub fn is_hidden(kind: &str, field: &str, value: &str) -> bool {
+    Doubt::of(kind, field).hides(value)
+}
+
+/// The objects that can hold a secret that [`hide_secrets`] does not find,
+/// because it has no name: code, data groups, and the text that a monitor sends.
+/// Each one has a word such as `authorization` or `token` in it.
+#[must_use]
+pub fn places_to_check(source: &str) -> Vec<String> {
+    static HINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)authorization|bearer|credential|passwd|password|passphrase|secret|token|api[-_ ]?key|cookie:",
+        )
+        .expect("a valid pattern")
+    });
+    let is_monitor =
+        |header: &str| header.starts_with("ltm monitor") || header.starts_with("gtm monitor");
+    tmsh::stanzas(source)
+        .0
+        .into_iter()
+        .filter(|stanza| {
+            if is_monitor(&stanza.header) {
+                let settings = tmsh::settings(&stanza.body).into_iter();
+                let mut texts =
+                    settings.filter(|one| matches!(one.key.as_str(), "send" | "args" | "run"));
+                texts.any(|one| HINT.is_match(&one.value))
+            } else {
+                FREE_TEXT.iter().any(|free| stanza.header.starts_with(free))
+                    && (HINT.is_match(&stanza.header) || HINT.is_match(&stanza.body))
+            }
+        })
+        .map(|stanza| stanza.header)
+        .collect()
+}
+
 /// A secret value of an object, for a comparison. It has no `Debug`, so that the
 /// value does not get into a message.
 #[derive(Clone, PartialEq, Eq)]
@@ -521,6 +558,23 @@ mod tests {
             assert!(!hidden.contains("SENTINEL"), "{hidden}");
             assert!(count > 0);
         }
+    }
+
+    #[test]
+    fn a_text_without_a_name_is_a_place_to_check() {
+        let text = "ltm monitor http /Shop/a {\n send \"GET / HTTP/1.1\\r\\nAuthorization: Basic eA==\"\n}\n\
+                    ltm monitor http /Shop/b {\n password x\n send \"GET /\"\n}\n\
+                    ltm rule /Shop/r {\n set token abc\n}\nltm rule /Shop/s {\n pool p\n}\n\
+                    ltm data-group internal /Shop/api_keys {\n records { x { } }\n}\n";
+        let expected = [
+            "ltm monitor http /Shop/a",
+            "ltm rule /Shop/r",
+            "ltm data-group internal /Shop/api_keys",
+        ];
+        assert_eq!(places_to_check(text), expected);
+        assert!(
+            is_hidden("auth ldap", "bind-pw", "x") && !is_hidden("auth ldap", "bind-pw", "none")
+        );
     }
 
     #[test]

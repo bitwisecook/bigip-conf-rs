@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::hide::hide_secrets;
+use crate::hide::{hide_secrets, places_to_check};
 use ipnet::{Ipv4Net, Ipv6Net};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -1370,6 +1370,9 @@ pub struct RedactReport {
     pub ips_remapped: usize,
     /// Rewritten source text.
     pub new_source: String,
+    /// The objects with a text in which only a person can find a secret. See
+    /// [`crate::hide::places_to_check`].
+    pub places_to_check: Vec<String>,
     /// The (possibly extended) redaction map, or `None` when IPs were kept.
     pub redaction_map: Option<RedactionMap>,
 }
@@ -1468,6 +1471,7 @@ pub fn redact_secrets(source: &str, opts: RedactOptions) -> Result<RedactReport,
     let (out, pem) = redact_pem_blocks(&out);
     let (out, others) = hide_secrets(&out);
     let secrets = secrets + others;
+    let places_to_check = places_to_check(&out);
     if opts.remap_ips {
         let mut rm = build_map(BuildMapOptions {
             text: &out,
@@ -1501,6 +1505,7 @@ pub fn redact_secrets(source: &str, opts: RedactOptions) -> Result<RedactReport,
             pem_blocks_replaced: pem,
             ips_remapped: ips,
             new_source: out,
+            places_to_check,
             redaction_map: Some(rm),
         })
     } else {
@@ -1509,6 +1514,7 @@ pub fn redact_secrets(source: &str, opts: RedactOptions) -> Result<RedactReport,
             pem_blocks_replaced: pem,
             ips_remapped: 0,
             new_source: out,
+            places_to_check,
             redaction_map: Some(RedactionMap::default()),
         })
     }
