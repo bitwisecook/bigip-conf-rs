@@ -13,14 +13,15 @@ use std::fmt::Write as _;
 use bigip_conf_tree::objects::{keeps_backslashes, quote, quote_field};
 use bigip_object::{Field, FieldState, Form, Object, Schema, Value, View};
 use serde_json::Value as Json;
+use tcl_registry::bigip::{ValueKind, default_registry};
 
 /// The text of the objects of a view, and the fields that it leaves out.
 #[derive(Debug, Default)]
 pub struct ViewText {
     /// One stanza for each object, as in a file that BIG-IP saves.
     pub text: String,
-    /// `kind field` for each setting that the source gave in a form that is
-    /// not enough to write it, and `kind` for an object of which the view does
+    /// `kind field` for each setting, and each other field with a name in its
+    /// text, that the source gave in a form that is not enough to write it, and `kind` for an object of which the view does
     /// not hold the fields.
     pub left_out: BTreeSet<String>,
 }
@@ -241,16 +242,31 @@ impl Writer<'_> {
                 Ok(format!("{name} {block}"))
             };
         }
-        let mut lines = text.lines();
-        match (lines.next(), lines.next()) {
+        let lines: Vec<_> = text.lines().collect();
+        // A name shows a use of an object, which `cleanup` must see, so it is
+        // written for each field.
+        let is_name = |line: &&str| line.starts_with('/') && !line.contains(char::is_whitespace);
+        if !lines.is_empty() && lines.iter().all(is_name) {
+            let list = undescribed_list(object.kind().as_str(), &name, text);
+            return Ok(match (list, lines.as_slice()) {
+                (Some(list), _) => format!("{name} {list}"),
+                (None, [one]) => format!("{name} {one}"),
+                (None, _) => format!("{name} {{ {} }}", lines.join(" ")),
+            });
+        }
+        let left_out = || Err(Some(format!("{} {name}", object.kind())));
+        if !self.is_setting(object, &name) {
+            let has_name = text.split_whitespace().any(|word| word.starts_with('/'));
+            return if has_name { left_out() } else { Err(None) };
+        }
+        if let Some(list) = undescribed_list(object.kind().as_str(), &name, text) {
+            return Ok(format!("{name} {list}"));
+        }
+        match lines.as_slice() {
             // An empty subcollection has only its flag.
-            (Some("true"), None) if rest.ends_with("Reference") => Err(None),
-            (Some(value), None) if self.is_setting(object, &name) => {
-                Ok(format!("{name} {}", quote(value)))
-            }
-            _ => Err(self
-                .is_setting(object, &name)
-                .then(|| format!("{} {name}", object.kind()))),
+            ["true"] if rest.ends_with("Reference") => Err(None),
+            [value] => Ok(format!("{name} {}", quote(value))),
+            _ => left_out(),
         }
     }
 
@@ -307,6 +323,26 @@ pub fn rooted(text: &str, partitions: &BTreeSet<String>) -> String {
 pub fn tmsh_text(json: &str, depth: usize) -> Option<String> {
     let json: Json = serde_json::from_str(json).ok()?;
     (json.is_array() || json.is_object()).then(|| tmsh_value(&json, depth))
+}
+
+/// A REST list that the catalogue of the view does not describe, as tmsh writes
+/// it. The view holds one item on each line, as it does a text of several lines,
+/// so the registry tells which of the two it is. None if it does not.
+#[must_use]
+pub fn undescribed_list(kind: &str, name: &str, text: &str) -> Option<String> {
+    let (module, object_type) = kind.split_once(' ')?;
+    let spec = default_registry().get_by_header(module, object_type)?;
+    let property = spec.properties.iter().find(|known| known.name == name)?;
+    let is_list = match property.value_type {
+        // `true` is the flag of an empty subcollection.
+        ValueKind::List => !matches!(text, "" | "none" | "true") && !text.starts_with(['{', '[']),
+        ValueKind::String => false,
+        _ => text.lines().nth(1).is_some(),
+    };
+    is_list.then(|| {
+        let items: Vec<_> = text.lines().map(quote).collect();
+        format!("{{ {} }}", items.join(" "))
+    })
 }
 
 fn tmsh_value(json: &Json, depth: usize) -> String {
@@ -414,11 +450,14 @@ pub fn kebab(rest: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use bigip_conf_tree::ltm;
-    use bigip_conf_tree::objects::read_objects;
+    use bigip_conf_tree::objects::{read_objects, read_view};
     use bigip_object::{Coverage, Input, ObjectRef, Observation, Origin, Provenance};
 
     use super::*;
+    use crate::cleanup::compute_cleanup;
 
     /// A view of one object that `source` gave, with each field as its state.
     fn view(source: &str, kind: &str, name: &str, fields: &[(&str, FieldState)]) -> View {
@@ -477,6 +516,60 @@ mod tests {
             read.inputs[0].words.get("description").map(|word| &**word),
             Some(description)
         );
+    }
+
+    /// One word shows no list, and two lines can be one text.
+    #[test]
+    fn the_registry_tells_a_rest_list_from_a_text() {
+        let list = |name, text| undescribed_list("ltm profile client-ssl", name, text);
+        let extensions = "cert-extension-includes";
+        let two = "basic-constraints\nsubject-alternative-name";
+        assert_eq!(
+            list(extensions, two).as_deref(),
+            Some("{ basic-constraints subject-alternative-name }")
+        );
+        assert_eq!(list(extensions, "a b").as_deref(), Some("{ \"a b\" }"));
+        assert_eq!(list(extensions, "none"), None);
+        assert_eq!(list("description", two), None);
+        assert_eq!(list("not-in-the-registry", two), None);
+
+        let fields = [("certExtensionIncludes", opaque(two))];
+        let written = write(&view("rest", "ltm profile client-ssl", "/Shop/c", &fields));
+        assert!(written.left_out.is_empty(), "{:?}", written.left_out);
+        assert!(written.text.contains(
+            "    cert-extension-includes { basic-constraints subject-alternative-name }\n"
+        ));
+    }
+
+    /// `false` for a setting is how a caller says that it does not know the field.
+    #[test]
+    fn cleanup_sees_a_name_in_a_field_that_no_one_describes() {
+        let fields = [
+            ("newLink", opaque("/Shop/one")),
+            ("newList", opaque("/Shop/two\n/Shop/three")),
+            ("newRule", opaque("min 1 of /Shop/four")),
+            ("newState", opaque("up")),
+        ];
+        let view = view("rest", "ltm virtual", "/Shop/web", &fields);
+        let written = view_text(&view, |_| true, |_, _| false);
+        assert_eq!(
+            written.text,
+            "ltm virtual /Shop/web {\n    new-link /Shop/one\n    \
+             new-list { /Shop/two /Shop/three }\n}\n"
+        );
+        assert_eq!(written.left_out, ["ltm virtual new-rule".to_owned()].into());
+        let pools = ["one", "two", "three", "spare"];
+        let pools = pools.map(|name| format!("ltm pool /Shop/{name} {{ }}\n"));
+        let text = written.text + &pools.concat();
+        let files = [("lab", text.as_str())];
+        let read = read_view("lab", &files).unwrap().view;
+        let report = compute_cleanup(&read, &files, &HashSet::<String>::new(), &[]);
+        let deletes: Vec<_> = report
+            .candidates
+            .iter()
+            .map(|one| &*one.full_path)
+            .collect();
+        assert_eq!(deletes, ["/Shop/spare"]);
     }
 
     #[test]
