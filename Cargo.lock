@@ -1753,7 +1753,7 @@ dependencies = [
 [[package]]
 name = "tcl-analysis"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "rustc-hash",
@@ -1778,7 +1778,7 @@ dependencies = [
 [[package]]
 name = "tcl-bigip-schema"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "serde_json",
  "tcl-dialect",
@@ -1787,7 +1787,7 @@ dependencies = [
 [[package]]
 name = "tcl-binding"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "imbl",
@@ -1816,7 +1816,7 @@ dependencies = [
 [[package]]
 name = "tcl-cmd-core"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "data-encoding",
  "jiff",
@@ -1834,12 +1834,12 @@ dependencies = [
 [[package]]
 name = "tcl-core-types"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 
 [[package]]
 name = "tcl-diagnostics"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "rustc-hash",
  "tcl-analysis",
@@ -1867,7 +1867,7 @@ dependencies = [
 [[package]]
 name = "tcl-dialect"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-core-types",
 ]
@@ -1875,7 +1875,7 @@ dependencies = [
 [[package]]
 name = "tcl-dialect-tcl"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-cmd-core",
  "tcl-core-types",
@@ -1891,7 +1891,7 @@ dependencies = [
 [[package]]
 name = "tcl-expr"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "libm",
  "num-bigint 0.5.1",
@@ -1904,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "tcl-ir"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "rustc-hash",
  "tcl-core-types",
@@ -1923,7 +1923,7 @@ dependencies = [
 [[package]]
 name = "tcl-irules"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "regex",
  "rustc-hash",
@@ -1950,7 +1950,7 @@ dependencies = [
 [[package]]
 name = "tcl-lexer"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bytecount",
  "tcl-core-types",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "tcl-lib-iapps"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-dialect",
  "tcl-registry",
@@ -1970,7 +1970,7 @@ dependencies = [
 [[package]]
 name = "tcl-lib-irules"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-cmd-core",
  "tcl-core-types",
@@ -1981,7 +1981,7 @@ dependencies = [
 [[package]]
 name = "tcl-lib-tmsh"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-dialect",
  "tcl-registry",
@@ -1990,7 +1990,7 @@ dependencies = [
 [[package]]
 name = "tcl-lowering"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "rustc-hash",
@@ -2014,7 +2014,7 @@ dependencies = [
 [[package]]
 name = "tcl-model"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "serde_json",
@@ -2031,7 +2031,7 @@ dependencies = [
 [[package]]
 name = "tcl-names"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "rustc-hash",
  "tcl-core-types",
@@ -2046,7 +2046,7 @@ dependencies = [
 [[package]]
 name = "tcl-native-model"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "sha2",
  "tcl-cmd-core",
@@ -2060,7 +2060,7 @@ dependencies = [
 [[package]]
 name = "tcl-numeric"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "num-bigint 0.5.1",
  "num-integer",
@@ -2072,7 +2072,7 @@ dependencies = [
 [[package]]
 name = "tcl-platform"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "jiff",
  "libc",
@@ -2082,7 +2082,7 @@ dependencies = [
 [[package]]
 name = "tcl-regex"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-cmd-core",
  "tcl-core-types",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "tcl-registry"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "rustc-hash",
@@ -2113,7 +2113,7 @@ dependencies = [
 [[package]]
 name = "tcl-runtime-api"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-core-types",
  "tcl-dialect",
@@ -2125,7 +2125,7 @@ dependencies = [
 [[package]]
 name = "tcl-source"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "strsim",
  "tcl-core-types",
@@ -2137,7 +2137,7 @@ dependencies = [
 [[package]]
 name = "tcl-sslictcl"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.2.17",
@@ -2159,7 +2159,7 @@ dependencies = [
 [[package]]
 name = "tcl-syntax"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "num-bigint 0.5.1",
@@ -2174,7 +2174,7 @@ dependencies = [
 [[package]]
 name = "tcl-unit"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "bitflags",
  "imbl",
@@ -2206,7 +2206,7 @@ dependencies = [
 [[package]]
 name = "tcl-value-syntax"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "tcl-core-types",
  "tcl-dialect",
@@ -2216,7 +2216,7 @@ dependencies = [
 [[package]]
 name = "tcl-values"
 version = "0.1.0"
-source = "git+https://github.com/bitwisecook/tcl-lsp?rev=f10c5c405a8386d20ea1c3631bf061d497bee6a5#f10c5c405a8386d20ea1c3631bf061d497bee6a5"
+source = "git+https://github.com/bitwisecook/tcl-lsp?rev=ab37e1e750865d6677f4171ae97452ee3e84d38c#ab37e1e750865d6677f4171ae97452ee3e84d38c"
 dependencies = [
  "num-bigint 0.5.1",
  "num-integer",
