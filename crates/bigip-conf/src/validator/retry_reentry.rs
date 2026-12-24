@@ -18,7 +18,7 @@ pub(super) fn check(
     documents: &RuleDocuments<'_>,
     emit: &mut RuleDiagnosticSink<'_>,
 ) {
-    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let registry = crate::registry::irules_commands();
     let mut cache = HashMap::<&str, Option<RetrySite>>::new();
     for (_, server) in view.virtual_servers.iter() {
         if !measured_builtin_profiles(view, server) {

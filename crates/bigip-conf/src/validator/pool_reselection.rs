@@ -31,7 +31,7 @@ pub(super) fn check(
     {
         return;
     }
-    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let registry = crate::registry::irules_commands();
     let mut cache = HashMap::<&str, Option<PoolReselectionSite>>::new();
     for (_, server) in view.virtual_servers.iter() {
         if !measured_builtin_profiles(view, server)

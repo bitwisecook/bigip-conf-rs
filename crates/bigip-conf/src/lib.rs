@@ -5,7 +5,7 @@
 //!
 //! The parser turns BIG-IP `.conf` / `.scf` text into a [`model`] of
 //! typed objects via `parse_bigip_conf` -> `BigipConfig`. The
-//! object/property *schema* is reused from `tcl_registry::bigip`.
+//! object/property *schema* is reused from `tcl_bigip_schema`.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -19,6 +19,7 @@ pub mod f5_trailer;
 pub mod flow;
 pub mod graph;
 pub mod grep;
+pub mod hud_chain;
 #[cfg(feature = "archive-input")]
 pub mod input;
 pub mod irule_context;
@@ -43,7 +44,8 @@ pub use bigip_conf_tree::schema;
 /// The reader for the output of tmsh `show`, with `field-fmt` and without it.
 pub use bigip_conf_tree::tmsh::show;
 pub use bigip_conf_tree::{
-    canonical, jsonfmt, links, model, parser, profile_graph, range, refs, value,
+    canonical, jsonfmt, links, model, object_names, parser, profile_graph, range, refs, registry,
+    value,
 };
 pub use error::BigipError;
 pub use range::{Position, Range};
