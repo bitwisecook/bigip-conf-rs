@@ -2,7 +2,18 @@ name: Rust
 
 on:
   pull_request:
+    paths-ignore: &documents
+      - '**.md'
+      - 'docs/**'
+      - LICENSE
   push:
+    branches: [main]
+    paths-ignore: *documents
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
