@@ -33,6 +33,9 @@ jobs:
           git checkout --detach "$GITHUB_SHA"
       - run: bash scripts/dev/sync-bigip-conf-tree-rs.sh
       - run: rustup show
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: 2.5.1
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings -A clippy::assert_is_empty
-      - run: cargo test --locked --workspace --all-features
+      - run: mbx clippy --locked --workspace --all-features --all-targets -- -D warnings -A clippy::assert_is_empty
+      - run: mbx test --locked --workspace --all-features
