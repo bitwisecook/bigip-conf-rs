@@ -35,6 +35,7 @@ pub mod tls;
 pub mod tmsh_emit;
 pub mod validator;
 pub mod vex;
+pub mod view_text;
 pub mod wireshark_profile;
 
 /// Shared object schema and version-scoped native capability evidence.
