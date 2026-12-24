@@ -95,3 +95,44 @@ fn cleanup_deletes_users_first_and_keeps_what_virtuals_use() {
     }
     assert_eq!(report.roots.len(), 1);
 }
+
+#[test]
+fn cleanup_keeps_settings_and_what_the_control_sdk_stores() {
+    let digest = "0123456789ab";
+    let records = [
+        "bigip_lock_a1",
+        "bigip_held_a1_t",
+        "bigip_fence_a1",
+        "bigip_fences",
+    ]
+    .map(|name| format!("ltm data-group internal /T/{name} {{\n    type string\n}}\n"))
+    .concat();
+    let source = format!(
+        "{records}ltm data-group internal /T/bigip_gen_a1 {{\n    records {{\n        previous {{\n            \
+         data policy_g{digest}\n        }}\n    }}\n    type string\n}}\n\
+         ltm data-group internal /T/bigip_owner {{\n    type string\n}}\n\
+         ltm monitor http /T/check {{\n    interval 5\n}}\n\
+         ltm pool /T/web_g{digest} {{\n    monitor /T/check\n}}\n\
+         ltm pool /T/web_gone {{ }}\n\
+         ltm persistence global-settings {{ }}\n\
+         ltm default-node-monitor {{\n    rule none\n}}\n\
+         ltm classification auto-update settings {{ }}\n\
+         ltm global-settings connection {{ }}\n"
+    );
+    let files = [("bigip.conf", source.as_str())];
+    let view = read_view("test", &files).expect("view").view;
+    let report = compute_cleanup(&view, &files, &HashSet::<String>::new(), &[]);
+    let mut deletes: Vec<&str> = report
+        .candidates
+        .iter()
+        .map(|candidate| candidate.delete_command.as_str())
+        .collect();
+    deletes.sort_unstable();
+    assert_eq!(
+        deletes,
+        [
+            "delete ltm data-group internal /T/bigip_owner",
+            "delete ltm pool /T/web_gone",
+        ]
+    );
+}
