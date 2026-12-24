@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::hide::hide_secrets;
 use ipnet::{Ipv4Net, Ipv6Net};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -1465,6 +1466,8 @@ pub struct RedactOptions {
 pub fn redact_secrets(source: &str, opts: RedactOptions) -> Result<RedactReport, BigipError> {
     let (out, secrets) = redact_property_values(source);
     let (out, pem) = redact_pem_blocks(&out);
+    let (out, others) = hide_secrets(&out);
+    let secrets = secrets + others;
     if opts.remap_ips {
         let mut rm = build_map(BuildMapOptions {
             text: &out,

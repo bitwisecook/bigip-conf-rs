@@ -19,6 +19,7 @@ pub mod f5_trailer;
 pub mod flow;
 pub mod graph;
 pub mod grep;
+pub mod hide;
 #[cfg(feature = "archive-input")]
 pub mod input;
 pub mod irule_context;
