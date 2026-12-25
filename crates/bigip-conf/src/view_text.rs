@@ -113,6 +113,7 @@ impl Writer<'_> {
             _ => name == "tm-partition",
         };
         let mut blocks: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut written = BTreeSet::new();
         let fields = observation.fields.iter();
         for (name, state) in fields.filter(|(name, _)| !not_text(name)) {
             let field = known.and_then(|kind| kind.get(name));
@@ -157,6 +158,8 @@ impl Writer<'_> {
                     blocks.entry(block).or_default().push(line);
                 }
                 (Some(line), None) => {
+                    let setting = line.split(' ').next().unwrap_or_default();
+                    written.insert(setting.to_owned());
                     let _ = writeln!(self.out.text, "{pad}{line}");
                 }
                 (None, _) => {}
@@ -169,16 +172,49 @@ impl Writer<'_> {
             }
             let _ = writeln!(self.out.text, "{pad}}}");
         }
-        let parts = known.into_iter().flat_map(|kind| &kind.fields);
-        for field in parts {
-            let Form::Parts(kind) = &field.form else {
-                continue;
+        self.parts(object, &written, schema, depth);
+    }
+
+    /// The lists of parts, without the ones that a field has written.
+    fn parts(
+        &mut self,
+        object: Object<'_>,
+        written: &BTreeSet<String>,
+        schema: &Schema,
+        depth: usize,
+    ) {
+        let Some(observation) = object.observation() else {
+            return;
+        };
+        let pad = "    ".repeat(depth);
+        let known = schema.get(object.kind());
+        // The catalogue has a field for some lists of parts. The key of a part of
+        // another list starts with the name of the list.
+        let mut lists: Vec<(&str, Vec<Object<'_>>)> = Vec::new();
+        for field in known.into_iter().flat_map(|kind| &kind.fields) {
+            if let Form::Parts(kind) = &field.form {
+                let parts = object.parts().filter(|part| part.kind() == kind);
+                lists.push((&field.tmsh, parts.collect()));
+            }
+        }
+        for (key, part) in &observation.parts {
+            let is_written = |(_, parts): &(&str, Vec<Object<'_>>)| {
+                parts.iter().any(|one| *one.reference() == part.key)
             };
-            let mut parts = object.parts().filter(|part| part.kind() == kind).peekable();
-            if parts.peek().is_none() {
+            let list = key.split_once('/').map_or("", |(list, _)| list);
+            if list.is_empty() || written.contains(list) || lists.iter().any(is_written) {
                 continue;
             }
-            let _ = writeln!(self.out.text, "{pad}{} {{", field.tmsh);
+            let Some(part) = object.parts().find(|one| *one.reference() == part.key) else {
+                continue;
+            };
+            match lists.iter_mut().find(|(name, _)| *name == list) {
+                Some((_, parts)) => parts.push(part),
+                None => lists.push((list, vec![part])),
+            }
+        }
+        for (list, parts) in lists.into_iter().filter(|(_, parts)| !parts.is_empty()) {
+            let _ = writeln!(self.out.text, "{pad}{list} {{");
             for part in parts {
                 let name = quote(part.name().unwrap_or_default());
                 let _ = writeln!(self.out.text, "{pad}    {name} {{");
@@ -315,7 +351,8 @@ impl Writer<'_> {
     }
 }
 
-/// The settings that REST has only as text, such as `userDefined NAME`.
+/// The settings that REST has only as text, such as `userDefined NAME`. A value
+/// has the escapes of tmsh, so it needs only the quotation marks.
 fn raw_values(json: &str, depth: usize) -> Option<String> {
     let Ok(Json::Object(fields)) = serde_json::from_str(json) else {
         return None;
@@ -327,7 +364,11 @@ fn raw_values(json: &str, depth: usize) -> Option<String> {
         } else {
             format!(" {}", quote(name))
         };
-        format!("{}{name} {}", kebab(field), tmsh_value(value, depth))
+        let value = match value {
+            Json::String(text) => format!("\"{text}\""),
+            other => tmsh_value(other, depth),
+        };
+        format!("{}{name} {value}", kebab(field))
     });
     let lines: Vec<_> = lines.collect();
     (!lines.is_empty()).then(|| lines.join(&format!("\n{}", "    ".repeat(depth))))
@@ -500,10 +541,13 @@ fn tmsh_setting(rest: &str, value: &Json, depth: usize) -> Option<String> {
 pub fn kebab(rest: &str) -> String {
     let mut out = String::with_capacity(rest.len() + 4);
     for letter in rest.chars() {
-        if letter.is_ascii_uppercase() {
+        // `useHttp_503OnError` is `use-http-503-on-error`.
+        if letter == '_' || letter.is_ascii_uppercase() {
             out.push('-');
         }
-        out.push(letter.to_ascii_lowercase());
+        if letter != '_' {
+            out.push(letter.to_ascii_lowercase());
+        }
     }
     out
 }
@@ -660,11 +704,14 @@ mod tests {
 
     #[test]
     fn the_variables_of_an_external_monitor_keep_their_names() {
-        let fields = [("apiRawValues", opaque(r#"{"userDefined My_Var": "a b"}"#))];
+        let fields = [(
+            "apiRawValues",
+            opaque(r#"{"userDefined My_Var": "a \\\\ b"}"#),
+        )];
         let written = write(&view("rest", "ltm monitor external", "/Shop/m", &fields));
         assert_eq!(
             written.text,
-            "ltm monitor external /Shop/m {\n    user-defined My_Var \"a b\"\n}\n"
+            "ltm monitor external /Shop/m {\n    user-defined My_Var \"a \\\\ b\"\n}\n"
         );
     }
 
