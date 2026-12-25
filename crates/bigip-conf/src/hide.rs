@@ -533,6 +533,15 @@ mod tests {
     }
 
     #[test]
+    fn a_text_that_looks_like_an_object_does_not_stop_the_hiding() {
+        let monitor = "ltm monitor https /A/m {\n    description \"a\n}\nltm pool /A/x { }\n\"\n    password marked-1\n}\n";
+        let server = "ltm auth ldap /A/l {\n    bind-pw marked-2\n}\n";
+        let (shown, count) = hide_secrets(&format!("{monitor}{server}"));
+        assert_eq!(count, 2, "{shown}");
+        assert!(!shown.contains("marked"), "{shown}");
+    }
+
+    #[test]
     fn each_secret_is_hidden_and_the_rest_stays() {
         let (text, count) = hide_secrets(SECRETS);
         assert!(!text.contains("SENTINEL"), "{text}");
