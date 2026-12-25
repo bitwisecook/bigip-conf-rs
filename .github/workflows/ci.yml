@@ -32,7 +32,8 @@ jobs:
           git fetch --no-tags origin "$GITHUB_REF"
           git checkout --detach "$GITHUB_SHA"
       - run: bash scripts/dev/sync-bigip-conf-tree-rs.sh
-      - run: rustup show
+      # The runner can have an older stable release than `rust-version` asks for.
+      - run: rustup update --no-self-update stable && rustup show
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           version: 2.5.1
