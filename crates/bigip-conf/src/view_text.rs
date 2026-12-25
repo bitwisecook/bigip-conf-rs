@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bigip_conf_tree::objects::{keeps_backslashes, quote, quote_field};
-use bigip_object::{Field, FieldState, Form, Object, Schema, Value, View};
+use bigip_object::{Field, FieldState, Form, Object, Origin, Schema, Value, View};
 use serde_json::Value as Json;
 use tcl_registry::bigip::{ValueKind, default_registry};
 
@@ -37,10 +37,28 @@ pub fn view_text(
     wanted: impl Fn(Object<'_>) -> bool,
     is_setting: impl Fn(&str, &str) -> bool,
 ) -> ViewText {
+    write(view, wanted, &is_setting, false)
+}
+
+/// As [`view_text`], with every value that the source gave: also each default,
+/// each empty value, and each REST field that the catalogue does not describe.
+/// It is for a comparison, which must not lose a setting.
+#[must_use]
+pub fn full_text(view: &View, wanted: impl Fn(Object<'_>) -> bool) -> ViewText {
+    write(view, wanted, &|_, _| true, true)
+}
+
+fn write(
+    view: &View,
+    wanted: impl Fn(Object<'_>) -> bool,
+    is_setting: &dyn Fn(&str, &str) -> bool,
+    full: bool,
+) -> ViewText {
     let mut writer = Writer {
         out: ViewText::default(),
         partitions: partitions(view),
-        is_setting: &is_setting,
+        is_setting,
+        full,
     };
     let objects = view.objects().filter(|object| object.parent().is_none());
     for object in objects.filter(|object| wanted(*object)) {
@@ -53,6 +71,8 @@ struct Writer<'a> {
     out: ViewText,
     partitions: BTreeSet<String>,
     is_setting: &'a dyn Fn(&str, &str) -> bool,
+    /// Whether to write defaults and empty values too.
+    full: bool,
 }
 
 impl Writer<'_> {
@@ -98,10 +118,23 @@ impl Writer<'_> {
             let field = known.and_then(|kind| kind.get(name));
             let from_rest_source = &*observation.provenance.source == "rest";
             let line = match (state, field) {
+                // The source did not give this one.
+                (
+                    FieldState::Known {
+                        origin: Origin::Default { .. },
+                        ..
+                    },
+                    _,
+                ) if self.full => None,
                 (FieldState::Known { value, .. }, Some(field)) => self.stated(object, field, value),
                 (FieldState::Opaque(text), Some(field))
                     if from_rest_source && let Some(text) = tmsh_text(text, depth) =>
                 {
+                    let text = if self.full && text == "{ }" {
+                        "none"
+                    } else {
+                        &*text
+                    };
                     (text != "{ }").then(|| format!("{} {text}", field.tmsh))
                 }
                 (FieldState::Opaque(text), _) if from_rest_source => {
@@ -165,7 +198,8 @@ impl Writer<'_> {
         let default = field.omitted.as_ref().map(|text| field.form.read(text));
         // The device calculates the node of a pool member from its name.
         let from_name = object.parent().is_some() && &*field.name == "node";
-        if field.device || from_name || default.as_ref() == Some(value) {
+        let is_default = !self.full && default.as_ref() == Some(value);
+        if field.device || from_name || is_default {
             return None;
         }
         let name = &field.tmsh;
@@ -175,7 +209,9 @@ impl Writer<'_> {
             (Form::Flag, Value::Flag(false)) => {
                 return field.opposite.as_ref().map(|(tmsh, _)| tmsh.to_string());
             }
-            (_, Value::List(items)) if items.is_empty() => return None,
+            (_, Value::List(items)) if items.is_empty() => {
+                return self.full.then(|| format!("{name} none"));
+            }
             (_, Value::List(items)) => {
                 let items = items
                     .iter()
@@ -228,6 +264,10 @@ impl Writer<'_> {
         if is_state(object, &name) {
             return state(&name, text).ok_or(None);
         }
+        // The variables of an external monitor. Their names are not field names.
+        if rest == "apiRawValues" {
+            return raw_values(text, depth).ok_or(None);
+        }
         if let Some(block) = tmsh_text(text, depth) {
             let words: Vec<_> = block.split_whitespace().collect();
             // REST states these also for an object that does not use them.
@@ -275,6 +315,24 @@ impl Writer<'_> {
     }
 }
 
+/// The settings that REST has only as text, such as `userDefined NAME`.
+fn raw_values(json: &str, depth: usize) -> Option<String> {
+    let Ok(Json::Object(fields)) = serde_json::from_str(json) else {
+        return None;
+    };
+    let lines = fields.iter().map(|(rest, value)| {
+        let (field, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        let name = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", quote(name))
+        };
+        format!("{}{name} {}", kebab(field), tmsh_value(value, depth))
+    });
+    let lines: Vec<_> = lines.collect();
+    (!lines.is_empty()).then(|| lines.join(&format!("\n{}", "    ".repeat(depth))))
+}
+
 /// Whether the field is the state of a node or a pool member.
 fn is_state(object: Object<'_>, field: &str) -> bool {
     ["ltm node", "ltm pool members"].contains(&object.kind().as_str())
@@ -294,6 +352,8 @@ fn state(field: &str, value: &str) -> Option<String> {
 pub fn partitions(view: &View) -> BTreeSet<String> {
     view.objects()
         .filter_map(Object::partition)
+        // The folder `/` is in no partition.
+        .filter(|partition| !partition.is_empty())
         .chain(["Common"])
         .map(str::to_owned)
         .collect()
@@ -454,7 +514,7 @@ mod tests {
 
     use bigip_conf_tree::ltm;
     use bigip_conf_tree::objects::{read_objects, read_view};
-    use bigip_object::{Coverage, Input, ObjectRef, Observation, Origin, Provenance};
+    use bigip_object::{Coverage, Input, ObjectRef, Observation, Provenance};
 
     use super::*;
     use crate::cleanup::compute_cleanup;
@@ -579,6 +639,41 @@ mod tests {
         assert_eq!(
             written.text,
             "ltm pool /Shop/p {\n    rules-of-new-kind { /Shop/a /Common/b x/y }\n}\n"
+        );
+    }
+
+    #[test]
+    fn the_full_text_has_defaults_and_fields_that_no_one_describes() {
+        let fields = [
+            ("newState", opaque("up")),
+            ("newList", opaque("[]")),
+            ("enabled", known(Value::Flag(true))),
+        ];
+        let virtual_server = view("rest", "ltm virtual", "/Shop/web", &fields);
+        let short = view_text(&virtual_server, |_| true, |_, _| false);
+        assert_eq!(short.text, "ltm virtual /Shop/web {\n}\n");
+        assert_eq!(
+            full_text(&virtual_server, |_| true).text,
+            "ltm virtual /Shop/web {\n    enabled\n    new-state up\n}\n"
+        );
+    }
+
+    #[test]
+    fn the_variables_of_an_external_monitor_keep_their_names() {
+        let fields = [("apiRawValues", opaque(r#"{"userDefined My_Var": "a b"}"#))];
+        let written = write(&view("rest", "ltm monitor external", "/Shop/m", &fields));
+        assert_eq!(
+            written.text,
+            "ltm monitor external /Shop/m {\n    user-defined My_Var \"a b\"\n}\n"
+        );
+    }
+
+    #[test]
+    fn the_root_folder_does_not_change_a_full_path() {
+        let folder = view("rest", "sys folder", "/", &[]);
+        assert_eq!(
+            rooted("/Common/a Common/b", &partitions(&folder)),
+            "/Common/a /Common/b"
         );
     }
 
