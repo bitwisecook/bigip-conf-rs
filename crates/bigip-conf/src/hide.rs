@@ -522,6 +522,17 @@ mod tests {
     const SECRETS: &str = include_str!("../tests/fixtures/secrets.conf");
 
     #[test]
+    fn a_quotation_mark_alone_in_code_does_not_stop_the_hiding() {
+        let rule = "ltm rule /A/r {\n    # a \" here\n}\n";
+        let user = "auth user u {\n    encrypted-password $6$abc\n}\n";
+        for text in [format!("{rule}{user}"), format!("{rule}{user}{rule}")] {
+            let (shown, count) = hide_secrets(&text);
+            assert_eq!(count, 1, "{shown}");
+            assert!(!shown.contains("$6$abc"), "{shown}");
+        }
+    }
+
+    #[test]
     fn each_secret_is_hidden_and_the_rest_stays() {
         let (text, count) = hide_secrets(SECRETS);
         assert!(!text.contains("SENTINEL"), "{text}");
