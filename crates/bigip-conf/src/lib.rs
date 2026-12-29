@@ -19,6 +19,7 @@ pub mod f5_trailer;
 pub mod flow;
 pub mod graph;
 pub mod grep;
+pub mod hide;
 pub mod hud_chain;
 #[cfg(feature = "archive-input")]
 pub mod input;
@@ -36,6 +37,7 @@ pub mod tls;
 pub mod tmsh_emit;
 pub mod validator;
 pub mod vex;
+pub mod view_text;
 pub mod wireshark_profile;
 
 /// Shared object schema and version-scoped native capability evidence.

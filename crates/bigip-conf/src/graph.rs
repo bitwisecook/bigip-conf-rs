@@ -235,7 +235,7 @@ impl<'a> Sources<'a> {
                 }
                 let field = match link.via {
                     Via::Code => format!("irule:{}", link.field),
-                    Via::Field | Via::Text => format!("{prefix}{}", link.field),
+                    Via::Field | Via::Mention | Via::Text => format!("{prefix}{}", link.field),
                 };
                 let target_kind = registry_kind(target.kind())
                     .map_or_else(|| target.kind().to_string(), str::to_owned);

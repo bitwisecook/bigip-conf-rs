@@ -96,7 +96,7 @@ impl IpNetwork {
     }
 }
 
-/// Packet formats without a route-domain field can identify domain zero.
+/// The address if it is in route domain zero.
 pub(crate) fn wire_ip(address: &str) -> Option<IpAddr> {
     let address = IPAddress::try_parse(address)?;
     (address.route_domain.unwrap_or(0) == 0).then_some(address.addr)
@@ -162,33 +162,45 @@ impl NameIndex {
         }
     }
 
-    /// Every label that applies to `address` (exact + subnet).
+    /// Every label that applies to `address` (exact + subnet). A capture does not
+    /// show route domains, so an address without one that has no label in domain
+    /// zero gets those of the other domains.
     #[must_use]
     pub fn lookup(&self, address: &str) -> Vec<String> {
         let Some(ip) = IPAddress::try_parse(address) else {
             return Vec::new();
         };
+        let names = self.names_where(&ip, |domain| domain == ip.route_domain.unwrap_or(0));
+        if names.is_empty() && ip.route_domain.is_none() {
+            return self.names_where(&ip, |_| true);
+        }
+        names
+    }
+
+    fn names_where(&self, ip: &IPAddress, in_domain: impl Fn(u32) -> bool) -> Vec<String> {
         let (exact, subnets) = if ip.is_ipv4() {
             (&self.v4, &self.v4_subnets)
         } else {
             (&self.v6, &self.v6_subnets)
         };
         let mut names: Vec<String> = Vec::new();
+        let mut add = |label: &String| {
+            if !names.contains(label) {
+                names.push(label.clone());
+            }
+        };
         for (address, labels) in exact {
             if IPAddress::try_parse(address).is_some_and(|candidate| {
-                candidate.addr == ip.addr
-                    && candidate.route_domain.unwrap_or(0) == ip.route_domain.unwrap_or(0)
+                candidate.addr == ip.addr && in_domain(candidate.route_domain.unwrap_or(0))
             }) {
-                for label in labels {
-                    if !names.contains(label) {
-                        names.push(label.clone());
-                    }
-                }
+                labels.iter().for_each(&mut add);
             }
         }
         for (net, label) in subnets {
-            if net.network.contains_ip(&ip) && !names.contains(label) {
-                names.push(label.clone());
+            let mut ip = ip.clone();
+            ip.route_domain = net.route_domain();
+            if in_domain(net.route_domain().unwrap_or(0)) && net.network.contains_ip(&ip) {
+                add(label);
             }
         }
         names
@@ -238,7 +250,7 @@ pub fn label(purpose: &str, parts: &[&str]) -> String {
     pieces.join("-")
 }
 
-/// Extract the address portion of a `[/Common/]ADDR[:port]` destination.
+/// Extract the address portion of a `[/Common/]ADDR[%RD][:port]` destination.
 #[must_use]
 pub fn split_destination(dest: &str) -> String {
     Destination::try_parse(dest)
@@ -768,6 +780,23 @@ type PackedRecords = (Vec<([u8; 4], Vec<String>)>, Vec<([u8; 16], Vec<String>)>)
 /// Resolve labels for every observed IP (or every inventory IP when both
 /// `observed` sets are `None`). Records are sorted by packed-address bytes for
 /// determinism.
+/// Add the labels of an address to its one record.
+fn add_record<const N: usize>(
+    records: &mut Vec<([u8; N], Vec<String>)>,
+    address: [u8; N],
+    labels: &[String],
+) {
+    if let Some((_, known)) = records.iter_mut().find(|(at, _)| *at == address) {
+        for label in labels {
+            if !known.contains(label) {
+                known.push(label.clone());
+            }
+        }
+    } else {
+        records.push((address, labels.to_vec()));
+    }
+}
+
 fn build_packed_records(
     index: &NameIndex,
     observed_v4: Option<&[String]>,
@@ -796,14 +825,14 @@ fn build_packed_records(
         return (v4_packed, v6_packed);
     }
 
-    for (address, labels) in &index.v4 {
-        if let Some(IpAddr::V4(ip)) = wire_ip(address) {
-            v4_packed.push((ip.octets(), labels.clone()));
-        }
-    }
-    for (address, labels) in &index.v6 {
-        if let Some(IpAddr::V6(ip)) = wire_ip(address) {
-            v6_packed.push((ip.octets(), labels.clone()));
+    let every = index.v4.iter().chain(&index.v6);
+    for (address, labels) in every.filter_map(|(a, l)| Some((IPAddress::try_parse(a)?, l))) {
+        let hidden = address.route_domain.unwrap_or(0) != 0
+            && !index.names_where(&address, |domain| domain == 0).is_empty();
+        match address.addr {
+            _ if hidden => {}
+            IpAddr::V4(ip) => add_record(&mut v4_packed, ip.octets(), labels),
+            IpAddr::V6(ip) => add_record(&mut v6_packed, ip.octets(), labels),
         }
     }
     v4_packed.sort_by_key(|(address, _)| *address);
@@ -911,7 +940,11 @@ mod tests {
         let src = "net self /Common/self_rd { address 192.0.2.53%2/24 }";
         let config = crate::parser::parse_bigip_conf(src, "Common");
         let index = build_name_index(&config, Some(src));
-        assert_eq!(index.lookup("192.0.2.53"), [] as [String; 0]);
+        assert_eq!(
+            index.lookup("192.0.2.53"),
+            ["self-common-self-rd", "net-common-self-rd"]
+        );
+        assert_eq!(index.lookup("192.0.2.53%3"), [] as [String; 0]);
         assert_eq!(
             index.lookup("192.0.2.53%2"),
             ["self-common-self-rd", "net-common-self-rd"]
@@ -940,6 +973,30 @@ mod tests {
         assert_eq!(split_destination("/Common/2001:db8::1.443"), "2001:db8::1");
         assert_eq!(split_destination("10.0.0.5"), "10.0.0.5");
         assert_eq!(split_destination("not-an-ip:80"), "");
+    }
+
+    #[test]
+    fn an_address_with_a_route_domain_has_its_names() {
+        assert_eq!(split_destination("/Shop/10.2.0.10%5:443"), "10.2.0.10%5");
+        assert_eq!(split_destination("/Shop/10.2.0.10%5"), "10.2.0.10%5");
+        assert_eq!(
+            split_destination("/Shop/2001:db8::20%5.443"),
+            "2001:db8::20%5"
+        );
+        let source = "\
+ltm node /Shop/web { address 10.3.0.1%5 }
+ltm pool /Shop/blue { members { /Shop/web:80 { address 10.3.0.1%5 } } }
+ltm virtual /Shop/v4 { destination /Shop/10.2.0.10%5:443 }
+ltm virtual /Shop/v6 { destination /Shop/2001:db8::20%5.443 }
+";
+        let config = parse_bigip_conf(source, "Common");
+        let index = build_name_index(&config, None);
+        assert_eq!(index.lookup("10.2.0.10"), ["vs-shop-v4"]);
+        assert_eq!(index.lookup("2001:db8::20"), ["vs-shop-v6"]);
+        assert_eq!(
+            index.lookup("10.3.0.1"),
+            ["pool-shop-web-80", "node-shop-web"]
+        );
     }
 
     #[test]

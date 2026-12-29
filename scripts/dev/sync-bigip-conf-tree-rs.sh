@@ -16,14 +16,24 @@ fetch_pinned_dependency() (
     destination="$root/../$name"
     upstream="https://github.com/bitwisecook/$name.git"
     pin=$(<"$root/$name.rev")
-    if [[ "$pin" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    case "$pin" in
+        *[!0-9a-f]*) object_format= ;;
+        *)
+            case ${#pin} in
+                40) object_format=sha1 ;;
+                64) object_format=sha256 ;;
+                *) object_format= ;;
+            esac
+            ;;
+    esac
+    if [[ -n "$object_format" ]]; then
         ref=$pin
-        refspec=$pin
+        fetch_ref=$pin
     elif [[ "$pin" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
         ref="refs/tags/$pin"
-        refspec="$ref:$ref"
+        fetch_ref="$ref:$ref"
     else
-        echo "Expected a commit, or a release or integration tag, in the dependency pin file" >&2
+        echo "Expected a tag or full commit SHA in $name.rev" >&2
         exit 1
     fi
     if [[ -e "$destination" || -L "$destination" ]]; then
@@ -33,11 +43,10 @@ fetch_pinned_dependency() (
             exit 1
         fi
         if ! git -C "$destination" rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
-            git -C "$destination" fetch --quiet origin "$refspec"
+            git -C "$destination" fetch --quiet --depth 1 origin "$fetch_ref"
         fi
         revision=$(git -C "$destination" rev-parse --verify "$ref^{commit}")
-        changes=$(git -C "$destination" status --porcelain)
-        if [[ -n "$changes" ]]; then
+        if [[ -n "$(git -C "$destination" status --porcelain)" ]]; then
             echo "Preserve your changes in $destination before switching to $pin" >&2
             exit 1
         fi
@@ -46,10 +55,15 @@ fetch_pinned_dependency() (
         fi
     else
         mkdir -p "$(dirname "$destination")"
-        scratch=$(mktemp -d "$root/../$name.XXXXXX")
+        scratch=$(mktemp -d "$destination.XXXXXX")
         trap 'rm -rf "$scratch"' EXIT
-        git clone --quiet --depth 1 --no-checkout "$upstream" "$scratch"
-        git -C "$scratch" fetch --quiet --depth 1 origin "$refspec"
+        if [[ -n "$object_format" ]]; then
+            git -C "$scratch" init --quiet --object-format="$object_format"
+            git -C "$scratch" remote add origin "$upstream"
+            git -C "$scratch" fetch --quiet --depth 1 origin "$fetch_ref"
+        else
+            git clone --quiet --depth 1 --branch "$pin" --no-checkout "$upstream" "$scratch"
+        fi
         git -C "$scratch" -c advice.detachedHead=false checkout --quiet --detach "$ref^{commit}"
         mv "$scratch" "$destination"
     fi

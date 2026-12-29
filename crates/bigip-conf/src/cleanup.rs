@@ -5,7 +5,8 @@
 //!
 //! Walks what every `ltm virtual` and GTM wide IP uses, through every kind of
 //! link, including names found in text and in iRules code. Any in-scope,
-//! deletable object that no walk reaches is a candidate. The candidates come
+//! deletable object that no walk reaches is a candidate. What the control SDK
+//! stores on the device is kept too. The candidates come
 //! in the reverse of the order of the links, so each `tmsh delete` runs after
 //! the objects that use its target are gone.
 
@@ -66,6 +67,28 @@ fn matches_keep_filter<S: BuildHasher>(
             .any(|prefix| stanza.name.starts_with(prefix))
 }
 
+/// What the control SDK stores on the device: the start of the name of its
+/// locks, their holders, its fences and its records of generations.
+const CONTROL_RECORDS: [&str; 5] = [
+    "bigip_lock_",
+    "bigip_held_",
+    "bigip_fence_",
+    "bigip_fences",
+    "bigip_gen_",
+];
+
+/// Whether the control SDK owns the object. Its records are data groups. A copy
+/// that it stages has the suffix `_g` and 12 hexadecimal digits, and the copy
+/// before the current one has no user but is needed to go back.
+fn is_of_control(kind: &str, name: &str) -> bool {
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    let copy = leaf.rsplit_once("_g").is_some_and(|(_, digest)| {
+        digest.len() == 12 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    copy || (kind.starts_with("ltm data-group")
+        && CONTROL_RECORDS.iter().any(|start| leaf.starts_with(start)))
+}
+
 /// Compute the cleanup report over a view. `files` are the `(file, text)`
 /// pairs that the view was read from.
 #[must_use]
@@ -85,11 +108,16 @@ pub fn compute_cleanup<S: BuildHasher>(
         .filter(|object| is_root_kind(object.kind()))
         .collect();
 
+    let of_control = stanzas
+        .iter()
+        .filter(|stanza| is_of_control(stanza.object.kind().as_str(), &stanza.name))
+        .map(|stanza| stanza.object);
+
     // Everything a root uses, through any link. A walk need not go past an
     // object that an earlier walk kept, since that walk went on from it.
     let mut kept: HashSet<Object<'_>> = HashSet::new();
-    for root in &roots {
-        if !kept.insert(*root) {
+    for root in roots.iter().copied().chain(of_control) {
+        if !kept.insert(root) {
             continue;
         }
         let reached = root.walk(Direction::Uses, &|object| !kept.contains(&object), None);
@@ -97,10 +125,13 @@ pub fn compute_cleanup<S: BuildHasher>(
     }
 
     // Candidates: unreached, in ltm/gtm scope, deletable kind, not kept-filtered.
+    // Settings such as `ltm persistence global-settings` have no path, and
+    // BIG-IP does not delete them.
     let candidates: HashMap<NodeId, &Stanza<'_>> = stanzas
         .iter()
         .filter(|stanza| {
             !kept.contains(&stanza.object)
+                && stanza.name.starts_with('/')
                 && matches!(stanza.module.as_str(), "ltm" | "gtm")
                 && is_deletable_kind(stanza.object.kind())
                 && !matches_keep_filter(stanza, keep_paths, keep_partitions)
