@@ -21,4 +21,15 @@ bash scripts/dev/sync-bigip-conf-tree-rs.sh
 cargo test --locked --workspace --all-features
 ```
 
+## Which tag to use
+
+Use `bigip-shared-object-v5.5`, `bigip-shared-object-v6.2` or a newer commit of
+`main`. Earlier tags can miss objects after code with a quotation mark alone, and
+so leave their secrets in shared text. Do not use `bigip-shared-object-v5.4`, which
+has only a part of the correction.
+
+`bigip-shared-object-v6.2` has more than the correction. It opens archives of up to
+2 GiB, and `view_text::full_text` writes every value and every list of parts for a
+comparison.
+
 The project is licensed under [MIT](LICENSE).
