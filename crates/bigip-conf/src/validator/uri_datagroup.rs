@@ -24,12 +24,12 @@ pub(super) fn check(
     if !groups.values().any(|good| *good) {
         return;
     }
-    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let registry = crate::registry::irules_commands();
     for (path, rule) in view.rules.iter() {
         let Some(ranges) = documents.ranges(rule) else {
             continue;
         };
-        let commands = irules_executable_commands(&rule.source, registry);
+        let commands = irules_executable_commands(&rule.source, registry.facts());
         for command in &commands {
             let Some((getter, group, normalized)) =
                 class_match(command, registry, documents.version)

@@ -13,8 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
 
 use serde::{Deserialize, Serialize};
-use tcl_registry::event_facts::events_for_profile;
-use tcl_registry::profile_defaults::{BigipVersion, profile_field_defaults};
+use tcl_bigip_schema::profile_defaults::{BigipVersion, profile_field_defaults};
 use tcl_sslictcl::{
     Certificate, Endpoint, KeyMatch, ProtocolVersion, TlsValue, evaluate_private_key_match,
     parse_certificates,
@@ -302,20 +301,15 @@ fn resolve_attached_profile(
     virtual_server: &BigipVirtualServer,
     profiles: &BTreeMap<String, &BigipProfile>,
 ) -> Option<String> {
-    if profiles.contains_key(reference) {
-        return Some(reference.to_owned());
-    }
-    if !reference.starts_with('/')
-        && let Some(partition) = virtual_server
-            .full_path
-            .strip_prefix('/')
-            .and_then(|path| path.split('/').next())
-        && let candidate = format!("/{partition}/{reference}")
-        && profiles.contains_key(&candidate)
-    {
-        return Some(candidate);
-    }
-    resolve_reference(reference, profiles)
+    crate::object_names::object_name_candidates(
+        reference,
+        profiles.keys().map(|path| (path.as_str(), path.as_str())),
+        crate::object_names::ObjectNamePolicy::ExactThenOwnerPartitionOrReferenceLeaf {
+            owner: &virtual_server.full_path,
+        },
+    )
+    .unique()
+    .map(ToOwned::to_owned)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -398,7 +392,7 @@ fn resolve_profile(
         inheritance_chain,
         fields,
         certificate_bindings,
-        events: events_for_profile(type_name)
+        events: crate::registry::profile_events(type_name)
             .into_iter()
             .map(str::to_owned)
             .collect(),
@@ -447,7 +441,7 @@ fn factory_profile(
         inheritance_chain: Vec::new(),
         fields,
         certificate_bindings,
-        events: events_for_profile(type_name(side))
+        events: crate::registry::profile_events(type_name(side))
             .into_iter()
             .map(str::to_owned)
             .collect(),
@@ -767,6 +761,28 @@ fn raw_profile_properties(config: &BigipConfig) -> BTreeMap<String, BTreeMap<Str
         .collect()
 }
 
+// File locators name entries in the supplied BIG-IP material map. They are
+// not paths admitted to the local host filesystem.
+fn material_source_key(source: &str) -> &str {
+    let Ok(uri) = fluent_uri::Uri::parse(source) else {
+        return source;
+    };
+    let path = uri.path().as_str();
+    // registry-axis-ok: irreducible — the file scheme belongs to the URI grammar and the borrowed path selects supplied material; until never
+    if uri.scheme().as_str().eq_ignore_ascii_case("file")
+        && uri
+            .authority()
+            .is_none_or(|authority| authority.as_str().is_empty())
+        && uri.query().is_none()
+        && uri.fragment().is_none()
+        && path.starts_with('/')
+    {
+        path
+    } else {
+        source
+    }
+}
+
 fn certificate_material<S: BuildHasher>(
     config: &BigipConfig,
     certificate_pems: &HashMap<String, String, S>,
@@ -778,10 +794,7 @@ fn certificate_material<S: BuildHasher>(
         };
         let candidates = [
             certificate.cache_path.as_str(),
-            certificate
-                .source_path
-                .strip_prefix("file://")
-                .unwrap_or(&certificate.source_path),
+            material_source_key(&certificate.source_path),
             certificate.full_path.as_str(),
             certificate.name.as_str(),
         ];
@@ -813,9 +826,7 @@ fn private_key_material<S: BuildHasher>(
         };
         let candidates = [
             key.cache_path.as_str(),
-            key.source_path
-                .strip_prefix("file://")
-                .unwrap_or(&key.source_path),
+            material_source_key(&key.source_path),
             key.full_path.as_str(),
             key.name.as_str(),
         ];
@@ -841,38 +852,39 @@ fn lookup_material(
     reference: &str,
     material: &BTreeMap<String, Vec<Certificate>>,
 ) -> Option<Vec<Certificate>> {
-    material.get(reference).cloned().or_else(|| {
-        let leaf = reference.rsplit('/').next().unwrap_or(reference);
+    crate::object_names::object_name_candidates(
+        reference,
         material
             .iter()
-            .find(|(path, _)| path.rsplit('/').next().unwrap_or(path) == leaf)
-            .map(|(_, certificates)| certificates.clone())
-    })
+            .map(|(path, certificates)| (path.as_str(), certificates)),
+        crate::object_names::ObjectNamePolicy::ExactThenReferenceLeaf,
+    )
+    .first_in_order()
+    .cloned()
 }
 
 fn lookup_key_material<'a>(
     reference: &str,
     material: &'a BTreeMap<String, String>,
 ) -> Option<&'a str> {
-    material.get(reference).map(String::as_str).or_else(|| {
-        let leaf = reference.rsplit('/').next().unwrap_or(reference);
+    crate::object_names::object_name_candidates(
+        reference,
         material
             .iter()
-            .find(|(path, _)| path.rsplit('/').next().unwrap_or(path.as_str()) == leaf)
-            .map(|(_, key)| key.as_str())
-    })
+            .map(|(path, key)| (path.as_str(), key.as_str())),
+        crate::object_names::ObjectNamePolicy::ExactThenReferenceLeaf,
+    )
+    .first_in_order()
 }
 
 fn resolve_reference<T>(reference: &str, objects: &BTreeMap<String, T>) -> Option<String> {
-    if objects.contains_key(reference) {
-        return Some(reference.to_owned());
-    }
-    let leaf = reference.rsplit('/').next().unwrap_or(reference);
-    let matches: Vec<&String> = objects
-        .keys()
-        .filter(|path| path.rsplit('/').next().unwrap_or(path) == leaf)
-        .collect();
-    (matches.len() == 1).then(|| matches[0].clone())
+    crate::object_names::object_name_candidates(
+        reference,
+        objects.keys().map(|path| (path.as_str(), path.as_str())),
+        crate::object_names::ObjectNamePolicy::ExactThenReferenceLeaf,
+    )
+    .unique()
+    .map(ToOwned::to_owned)
 }
 
 fn profile_side(profile_type: ProfileType) -> TlsProfileSide {
@@ -986,6 +998,85 @@ const fn effective_origin(origin: EffectiveValueOrigin) -> &'static str {
 mod tests {
     use super::*;
     use crate::parser::parse_bigip_conf;
+
+    /// A self-signed certificate made by OpenSSL in a private temporary
+    /// directory (`tcl-bigip-query/tests/fixtures/certificate-generation.md`);
+    /// the repository holds no certificate material.
+    fn generated_certificate_pem() -> String {
+        use std::os::unix::fs::DirBuilderExt;
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).expect("remove temporary certificate material");
+            }
+        }
+        let directory = Directory(
+            std::env::temp_dir().join(format!("tcl-bigip-certificate-{}", std::process::id())),
+        );
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory.0)
+            .expect("create private temporary certificate directory");
+        let path = |name: &str| {
+            directory
+                .0
+                .join(name)
+                .to_str()
+                .expect("UTF-8 path")
+                .to_owned()
+        };
+        let (key, certificate) = (path("key.pem"), path("certificate.pem"));
+        for arguments in [
+            vec![
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+                &key,
+            ],
+            vec![
+                "req",
+                "-new",
+                "-x509",
+                "-key",
+                &key,
+                "-out",
+                &certificate,
+                "-sha256",
+                "-days",
+                "2",
+                "-subj",
+                "/C=US/O=Example Corp/CN=example.test",
+            ],
+        ] {
+            let output = std::process::Command::new("openssl")
+                .args(&arguments)
+                .output()
+                .expect("OpenSSL is required for the generated certificate test");
+            assert!(
+                output.status.success(),
+                "OpenSSL failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::read_to_string(&certificate).expect("read the generated certificate")
+    }
+
+    #[test]
+    fn projects_local_file_locators_to_material_keys() {
+        for (source, expected) in [
+            ("file:///config/cert%20a.pem", "/config/cert%20a.pem"),
+            ("/config/cert a.pem", "/config/cert a.pem"),
+            (
+                "file://remote/config/cert.pem",
+                "file://remote/config/cert.pem",
+            ),
+        ] {
+            assert_eq!(material_source_key(source), expected);
+        }
+    }
 
     #[test]
     fn resolves_inheritance_multi_sni_and_event_facts() {
@@ -1104,7 +1195,10 @@ ltm virtual https {
 ";
         let config = parse_bigip_conf(source, "Common");
         let imported = import_bigip_tls(&config, None, &HashMap::new());
-        assert!(imported.endpoints[0].endpoint.protocols.is_empty());
+        assert_eq!(
+            imported.endpoints[0].endpoint.protocols,
+            [] as [tcl_sslictcl::ProtocolVersion; 0]
+        );
         assert!(imported.notices.iter().any(|notice| {
             notice.kind == "unknown-tmos-version" && notice.object == "/Common/custom"
         }));
@@ -1132,7 +1226,10 @@ ltm virtual https {
         );
         assert_eq!(profile.used_by_virtuals, ["/Common/https"]);
         assert_eq!(imported.endpoints.len(), 1);
-        assert!(imported.endpoints[0].certificates.is_empty());
+        assert_eq!(
+            imported.endpoints[0].certificates,
+            [] as [tcl_sslictcl::Certificate; 0]
+        );
         assert_eq!(
             imported.endpoints[0].key_match.status,
             tcl_sslictcl::KeyMatchStatus::Unknown
@@ -1145,7 +1242,10 @@ ltm virtual https {
             BigipVersion::parse("17.1"),
             &HashMap::new(),
         );
-        assert!(mutated_import.endpoints.is_empty());
+        assert_eq!(
+            mutated_import.endpoints,
+            [] as [crate::tls::VirtualTlsEndpoint; 0]
+        );
     }
 
     #[test]
@@ -1180,7 +1280,7 @@ ltm virtual /Common/https {
         let config = parse_bigip_conf(source, "Common");
         let material = HashMap::from([(
             "/Common/default.crt".to_owned(),
-            include_str!("../tests/fixtures/x509_example.pem").to_owned(),
+            generated_certificate_pem(),
         )]);
         let imported = import_bigip_tls(&config, BigipVersion::parse("17.1"), &material);
         let endpoint = &imported.endpoints[0];
@@ -1195,7 +1295,13 @@ ltm virtual /Common/https {
 
     #[test]
     fn dynamic_options_do_not_project_a_partial_protocol_set() {
-        assert!(protocols_from_options("no-tlsv1 $runtime_options").is_empty());
-        assert!(protocols_from_options("[profile::options]").is_empty());
+        assert_eq!(
+            protocols_from_options("no-tlsv1 $runtime_options"),
+            [] as [tcl_sslictcl::ProtocolVersion; 0]
+        );
+        assert_eq!(
+            protocols_from_options("[profile::options]"),
+            [] as [tcl_sslictcl::ProtocolVersion; 0]
+        );
     }
 }

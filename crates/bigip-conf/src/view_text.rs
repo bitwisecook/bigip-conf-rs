@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use bigip_conf_tree::objects::{keeps_backslashes, quote, quote_field};
 use bigip_object::{Field, FieldState, Form, Object, Schema, Value, View};
 use serde_json::Value as Json;
-use tcl_registry::bigip::{ValueKind, default_registry};
+use tcl_bigip_schema::{ValueKind, default_registry};
 
 /// The text of the objects of a view, and the fields that it leaves out.
 #[derive(Debug, Default)]

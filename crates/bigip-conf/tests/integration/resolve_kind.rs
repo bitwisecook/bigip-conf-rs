@@ -9,7 +9,7 @@
 use bigip_conf_tree::objects::read_view;
 use bigip_object::name::candidates;
 use bigip_object::{Kind, ObjectRef};
-use tcl_registry::bigip::default_registry;
+use tcl_bigip_schema::default_registry;
 
 /// The kinds of the view for a registry kind, or for a bare object type.
 fn kinds(kind: &str) -> Vec<Kind> {

@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
-use tcl_registry::bigip::{default_registry, provisioning_enabled};
-use tcl_registry::profile_defaults::BigipVersion;
+use tcl_bigip_schema::profile_defaults::BigipVersion;
+use tcl_bigip_schema::{default_registry, provisioning_enabled};
 
 use crate::model::ModelObject;
 use crate::parser::BigipConfig;

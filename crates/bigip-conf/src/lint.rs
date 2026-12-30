@@ -23,8 +23,9 @@ use crate::parser::driver::BigipConfig;
 use crate::range::Range;
 use crate::validator::{
     DiagSeverity, RuleDocument, RuleDocuments, check_rule_context,
-    check_virtual_event_profile_graph,
+    check_virtual_event_profile_graph, rule_event_handlers,
 };
+use crate::value::MonitorExpression;
 
 /// The lint rule categories, in fixed order.
 pub const CATEGORIES: [&str; 2] = [LintCategory::Config.as_str(), LintCategory::Irule.as_str()];
@@ -127,28 +128,25 @@ fn py_repr(s: &str) -> String {
 /// pool-member; `/Common/<factory monitor>` downgrades to `info`.
 fn rule_orphan_monitor(view: &ModelView<'_>, out: &mut Vec<Finding>) {
     let mut in_use: HashSet<String> = HashSet::new();
-    for (_path, pool) in view.pools.iter() {
-        if !pool.monitor.is_empty() {
-            let first = pool.monitor.split(' ').next().unwrap_or("");
-            if let Some(resolved) = resolve_name(first, &view.monitors, view.default_partition) {
-                in_use.insert(resolved);
-            }
-        }
-        for member in member_iter(pool) {
-            if !member.monitor.is_empty() {
-                let first = member.monitor.split(' ').next().unwrap_or("");
-                if let Some(resolved) = resolve_name(first, &view.monitors, view.default_partition)
-                {
-                    in_use.insert(resolved);
-                }
-            }
-        }
+    for (path, pool) in view.pools.iter() {
+        let partition =
+            crate::object_names::object_path_partition(path).unwrap_or(view.default_partition);
+        let rules = std::iter::once(pool.monitor.as_str())
+            .chain(member_iter(pool).map(|member| member.monitor.as_str()));
+        in_use.extend(
+            rules
+                .filter_map(MonitorExpression::try_parse)
+                .flat_map(|expression| expression.monitors)
+                .filter_map(|name| resolve_name(&name, &view.monitors, partition)),
+        );
     }
     for (path, monitor) in view.monitors.iter() {
         if in_use.contains(path) {
             continue;
         }
-        if path.starts_with("/Common/") && monitor.full_path == path {
+        if crate::object_names::object_path_partition(path) == Some("Common")
+            && monitor.full_path == path
+        {
             out.push(Finding {
                 location: None,
                 rule_id: "orphan-monitor".to_owned(),
@@ -408,7 +406,9 @@ fn rule_irule_missing_object(
     }
     for (path, rule) in view.rules.iter() {
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        for reference in extract_irules_object_references(&rule.source, None, irules_registry) {
+        for reference in
+            extract_irules_object_references(&rule.source, None, irules_registry.facts())
+        {
             let Some(kind) = classify_reference_kind(&reference.kinds) else {
                 continue;
             };
@@ -470,11 +470,8 @@ pub fn run_lint(
         ModelView::build(config)
     };
 
-    let events = EventRegistry::build();
-    let irules_registry = tcl_registry::model::ingress::static_context_for_profile(
-        tcl_dialect::DialectProfile::irules(),
-    )
-    .commands();
+    let events = crate::registry::events();
+    let irules_registry = crate::registry::irules_commands();
 
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -544,23 +541,27 @@ fn append_virtual_profile_findings(
     documents: Option<&RuleDocuments<'_>>,
     out: &mut Vec<Finding>,
 ) {
-    check_virtual_event_profile_graph(view, &mut |server, diagnostic| {
-        let location = documents
-            .and_then(|documents| documents.virtual_origin(&server.full_path))
-            .zip(server.range)
-            .map(|(document, range)| location_for_range(range, document));
-        out.push(Finding {
-            rule_id: diagnostic.code,
-            severity: match diagnostic.severity {
-                DiagSeverity::Warning => "warning",
-                DiagSeverity::Hint => "info",
-            },
-            category: LintCategory::Config,
-            full_path: server.full_path.clone(),
-            message: diagnostic.message,
-            location,
-        });
-    });
+    check_virtual_event_profile_graph(
+        view,
+        &rule_event_handlers(view),
+        &mut |server, diagnostic| {
+            let location = documents
+                .and_then(|documents| documents.virtual_origin(&server.full_path))
+                .zip(server.range)
+                .map(|(document, range)| location_for_range(range, document));
+            out.push(Finding {
+                rule_id: diagnostic.code,
+                severity: match diagnostic.severity {
+                    DiagSeverity::Warning => "warning",
+                    DiagSeverity::Hint => "info",
+                },
+                category: LintCategory::Config,
+                full_path: server.full_path.clone(),
+                message: diagnostic.message,
+                location,
+            });
+        },
+    );
 }
 
 fn append_rule_context_findings(

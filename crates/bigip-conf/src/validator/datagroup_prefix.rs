@@ -34,7 +34,7 @@ pub(super) fn check(
         .filter_map(|attachment| resolve_name(&attachment, &view.rules, view.default_partition))
         .collect();
 
-    let registry = tcl_registry::model::ingress::static_context_for("f5-irules").commands();
+    let registry = crate::registry::irules_commands();
     for (path, rule) in view.rules.iter() {
         if !attached.contains(path) {
             continue;
@@ -42,7 +42,7 @@ pub(super) fn check(
         let Some(ranges) = documents.ranges(rule) else {
             continue;
         };
-        for command in irules_executable_commands(&rule.source, registry) {
+        for command in irules_executable_commands(&rule.source, registry.facts()) {
             let Some((group, prefix)) = prefix_search(&command, registry) else {
                 continue;
             };
